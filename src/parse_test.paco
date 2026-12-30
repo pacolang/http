@@ -12,12 +12,12 @@ fn limits() -> HeadLimits {
 /// words, `more` when it isn't whole, or the status that refuses it.
 fn request(text: string) -> string {
     let bytes = text.as_bytes();
-    let len = match HeadScan::new().find(&bytes, 0, bytes.len(), limits()) {
+    let len = match HeadScan::new().find(bytes, 0, bytes.len(), limits()) {
         Ok(Some(len)) => len,
         Ok(None) => return "more",
         Err(e) => return e.status.display(),
     };
-    let head = match parse_request_head(&bytes, 0, len, 4) {
+    let head = match parse_request_head(bytes, 0, len, 4) {
         Ok(head) => head,
         Err(e) => return e.status.display(),
     };
@@ -123,12 +123,12 @@ fn a_head_that_comes_a_byte_at_a_time_is_the_same() {
     let bytes = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes();
     let mut scan = HeadScan::new();
     for end in 0..bytes.len() {
-        match scan.find(&bytes, 0, end, limits()) {
+        match scan.find(bytes, 0, end, limits()) {
             Ok(None) => {}
             _ => panic("stopped at " + end.display()),
         }
     }
-    match scan.find(&bytes, 0, bytes.len(), limits()) {
+    match scan.find(bytes, 0, bytes.len(), limits()) {
         Ok(Some(len)) => test::assert_eq(len, bytes.len()),
         _ => panic("the head was not found"),
     }
@@ -136,7 +136,7 @@ fn a_head_that_comes_a_byte_at_a_time_is_the_same() {
 
 #[test]
 fn a_value_that_is_not_utf_8_is_read_as_latin_1() {
-    let mut bytes = "GET / HTTP/1.1\r\nA: caf_\r\n\r\n".as_bytes();
+    let mut bytes = "GET / HTTP/1.1\r\nA: caf_\r\n\r\n".to_bytes();
     bytes[22] = 233;
     match parse_request_head(&bytes, 0, bytes.len(), 4) {
         Ok(head) => test::assert_eq(head.headers.get("a").unwrap().clone(), "café"),
@@ -146,7 +146,7 @@ fn a_value_that_is_not_utf_8_is_read_as_latin_1() {
 
 fn response(method: string, text: string) -> string {
     let bytes = text.as_bytes();
-    let head = match parse_response_head(&bytes, 0, bytes.len(), 4) {
+    let head = match parse_response_head(bytes, 0, bytes.len(), 4) {
         Ok(head) => head,
         Err(e) => return e.message,
     };
@@ -171,7 +171,7 @@ fn reads_a_response_head() {
 
 fn chunk(line: string) -> i64 {
     let bytes = line.as_bytes();
-    match parse_chunk_size(&bytes, 0, bytes.len()) {
+    match parse_chunk_size(bytes, 0, bytes.len()) {
         Ok(size) => size,
         Err(_) => -1,
     }
@@ -225,7 +225,7 @@ fn reads_a_url() {
     test::assert_eq(url("http://[::1]:81/"), "http://[::1]:81 ::1 81 /");
     test::assert_eq(url("http://a:/"), "http://a a 80 /");
     for bad in "http://|http:///a|http://a:b/|http://a:0/|http://a:65536/|http://u@a/|http://[::1/|http://[::1]x/".split(&"|") {
-        test::assert(url(bad).ends_with(&"its host or port is not valid"));
+        test::assert(url(bad.clone()).ends_with(&"its host or port is not valid"));
     }
     test::assert(url("ftp://a").ends_with(&"it does not start with http:// or https://"));
     test::assert(url("http://a/b c").ends_with(&"it has a character that must be percent-encoded"));

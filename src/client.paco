@@ -100,7 +100,7 @@ pub struct Fetch {
             None => {}
         }
         let method_bytes = fetch.method.as_bytes();
-        if !is_token(&method_bytes, 0, method_bytes.len()) || fetch.method == "CONNECT" {
+        if !is_token(method_bytes, 0, method_bytes.len()) || fetch.method == "CONNECT" {
             return Err(invalid_header("`" + fetch.method + "` is not a method to send"));
         }
         let start = time::Instant::now();

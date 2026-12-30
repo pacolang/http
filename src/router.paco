@@ -60,7 +60,7 @@ pub struct Router {
         let mut at = 0;
         for segment in after(&pattern, 1).split(&"/") {
             if segment.starts_with(&"{") && segment.ends_with(&"}") && segment.len() > 2 {
-                let name = segment.get(1, segment.len() - 1).unwrap_or("");
+                let name = segment.get(1..segment.len() - 1).unwrap_or(&"").clone();
                 if names.contains(&name) {
                     panic("http: the route `" + pattern + "` has two parameters called `" + name + "`");
                 }
@@ -69,7 +69,7 @@ pub struct Router {
             } else if segment.contains(&"{") || segment.contains(&"}") {
                 panic("http: in the route `" + pattern + "`, a parameter must be a whole segment, as in `/{name}`");
             } else {
-                at = router.literal_after(at, segment);
+                at = router.literal_after(at, segment.clone());
             }
         }
         for route in &router.nodes[at].routes {
@@ -112,7 +112,7 @@ pub struct Router {
     fn answer(&self, request: &mut Request) -> Response {
         let mut segments: Vec<string> = Vec::new();
         for part in after(&request.path, 1).split(&"/") {
-            match decode(&part) {
+            match decode(part) {
                 Some(segment) => segments.push(segment),
                 None => return malformed("the path is not valid percent-encoded text").response(),
             }

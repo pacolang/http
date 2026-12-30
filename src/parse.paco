@@ -211,7 +211,7 @@ fn body_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
         return Ok(None);
     }
     let digits = lengths[0].as_bytes();
-    match parse_digits(&digits, 0, digits.len()) {
+    match parse_digits(digits, 0, digits.len()) {
         Some(n) => Ok(Some(Framing::Length(n))),
         None => Err(malformed("Content-Length is not a number")),
     }

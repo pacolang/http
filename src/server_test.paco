@@ -103,7 +103,7 @@ fn read_all_text(stream: &net::Stream) -> string {
     let mut kept: Vec<string> = Vec::new();
     for line in string_from_bytes(&bytes, 0, bytes.len()).unwrap().split(&"\r\n") {
         if !line.starts_with(&"date: ") {
-            kept.push(line);
+            kept.push(line.clone());
         }
     }
     kept.join(&"|")
@@ -126,8 +126,8 @@ fn exchange_with(options: Options, text: string) -> string {
 /// The first line of the answer to a `GET` of `path`, and its body.
 fn status_and_body(method: string, path: string) -> string {
     let answer = exchange(method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-    let parts = answer.split(&"||");
-    parts[0].split(&"|")[0] + "|" + parts[1]
+    let parts = answer.split(&"||").collect<Vec<&string>>();
+    parts[0].split(&"|").collect<Vec<&string>>()[0] + "|" + parts[1]
 }
 
 const HELLO: string = "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|";

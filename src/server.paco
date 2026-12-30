@@ -314,13 +314,13 @@ fn read_request(wire: Wire, options: &Options) -> Result<Option<Request>, Error>
     let target = origin_form(&head.method, &head.target)?;
     let framing = request_framing(&head.headers, head.minor)?;
     let bytes = target.as_bytes();
-    let path_end = find_byte(&bytes, 0, bytes.len(), 63);
+    let path_end = find_byte(bytes, 0, bytes.len(), 63);
     let query_at = if path_end < bytes.len() { path_end + 1 } else { path_end };
     let waiting = head.minor > 0 && head.headers.lists("expect", &"100-continue");
     let RequestHead { method, target: _, minor, headers } = head;
     Ok(Some(Request {
-        path: ascii(&bytes, 0, path_end),
-        query: ascii(&bytes, query_at, bytes.len()),
+        path: ascii(bytes, 0, path_end),
+        query: ascii(bytes, query_at, bytes.len()),
         method: method,
         headers: headers,
         params: Vec::new(),

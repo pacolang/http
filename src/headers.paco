@@ -117,7 +117,7 @@ pub struct Headers {
 
 fn check_field(name: &string, value: &string) -> Result<(), Error> {
     let bytes = name.as_bytes();
-    if !is_token(&bytes, 0, bytes.len()) {
+    if !is_token(bytes, 0, bytes.len()) {
         return Err(invalid_header("`" + *name + "` is not a header name"));
     }
     for b in value.bytes() {

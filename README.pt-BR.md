@@ -101,7 +101,7 @@ fn page(url: string) -> Result<string, http::Error> {
 
 let mut reply = http::Fetch::new("PUT", "https://example.com/items/1")
     .header("authorization", "Bearer " + token)
-    .body("application/json", item.as_bytes())
+    .body("application/json", item.to_bytes())
     .timeout(time::Duration::seconds(5))
     .send()?;
 ```

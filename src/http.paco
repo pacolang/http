@@ -139,16 +139,16 @@ pub struct Response {
 
     /// Plain text.
     pub fn text(body: string) -> Response {
-        Response::new("text/plain; charset=utf-8", body.as_bytes())
+        Response::new("text/plain; charset=utf-8", body.to_bytes())
     }
 
     pub fn html(body: string) -> Response {
-        Response::new("text/html; charset=utf-8", body.as_bytes())
+        Response::new("text/html; charset=utf-8", body.to_bytes())
     }
 
     /// Text that already is JSON.
     pub fn json(body: string) -> Response {
-        Response::new("application/json", body.as_bytes())
+        Response::new("application/json", body.to_bytes())
     }
 
     /// Only a status: its name is the body, when it may have one.
@@ -219,7 +219,7 @@ pub struct BodyWriter {
 
     /// Sends text now.
     pub fn write_string(&self, text: &string) -> Result<(), Error> {
-        self.write(&text.as_bytes())
+        self.write(text.as_bytes())
     }
 }
 
@@ -261,11 +261,11 @@ fn send_with_head(
     let first = head.as_bytes();
     let last = tail.as_bytes();
     if data.len() > WRITE_SIZE {
-        send(stream, &first, stall)?;
+        send(stream, first, stall)?;
         send(stream, data, stall)?;
-        return send(stream, &last, stall);
+        return send(stream, last, stall);
     }
-    let mut all = copied(&first, 0, first.len(), first.len() + data.len() + last.len());
+    let mut all = copied(first, 0, first.len(), first.len() + data.len() + last.len());
     for i in 0..data.len() {
         all[first.len() + i] = data[i];
     }
@@ -312,10 +312,10 @@ fn send_response(
                 head.push_str("transfer-encoding: chunked\r\n");
             }
             head.push_str("\r\n");
-            send(stream, &head.to_string().as_bytes(), stall)?;
+            send(stream, head.to_string().as_bytes(), stall)?;
             let writer = BodyWriter { stream: stream.clone(), stall: stall, chunked: chunked, silent: silent };
             write(&writer)?;
-            if chunked && !silent { send(stream, &"0\r\n\r\n".as_bytes(), stall) } else { Ok(()) }
+            if chunked && !silent { send(stream, "0\r\n\r\n".as_bytes(), stall) } else { Ok(()) }
         }
     }
 }
@@ -334,8 +334,10 @@ pub fn http_date(time: time::SystemTime) -> string {
     let month = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month + 2) / 5 + 1;
     let year = year_of_cycle + cycle * 400 + if month < 10 { 0 } else { 1 };
-    let weekday = "ThuFriSatSunMonTueWed".get(days % 7 * 3, days % 7 * 3 + 3).unwrap_or("");
-    let month_name = "MarAprMayJunJulAugSepOctNovDecJanFeb".get(month * 3, month * 3 + 3).unwrap_or("");
+    let weekdays = "ThuFriSatSunMonTueWed";
+    let weekday = weekdays.get(days % 7 * 3..days % 7 * 3 + 3).unwrap_or(&"");
+    let months = "MarAprMayJunJulAugSepOctNovDecJanFeb";
+    let month_name = months.get(month * 3..month * 3 + 3).unwrap_or(&"");
     weekday + ", " + two_digits(day) + " " + month_name + " " + year.display() + " " + two_digits(left / 3600) + ":"
         + two_digits(left % 3600 / 60) + ":" + two_digits(left % 60) + " GMT"
 }
