@@ -187,7 +187,7 @@ fn refuses_what_is_malformed_and_closes() {
     let next = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
     test::assert_eq(
         exchange("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n" + next),
-        "HTTP/1.1 400 Bad Request|content-type: text/plain; charset=utf-8|connection: close|content-length: 58||"
+        "HTTP/1.1 400 Bad Request|content-type: text/plain; charset=utf-8|connection: close|content-length: 52||"
             + "both Content-Length and Transfer-Encoding are given\n"
     );
 }
