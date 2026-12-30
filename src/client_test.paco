@@ -1,0 +1,341 @@
+module http;
+
+use stdlib::net;
+use stdlib::test;
+use stdlib::time;
+
+/// A server that gives the same answers whatever it is asked, one for each
+/// connection, and then ends.
+struct Canned {
+    port: i64,
+    done: JoinHandle<Vec<string>>,
+
+    fn url(&self, path: string) -> string {
+        "http://127.0.0.1:" + self.port.display() + path
+    }
+
+    /// The requests it got, with `|` for each end of line and `HOST` for its
+    /// address.
+    fn requests(self) -> Vec<string> {
+        let port = self.port;
+        match self.done.join() {
+            Ok(all) => {
+                let mut shown: Vec<string> = Vec::new();
+                for request in all {
+                    let lines = request.split(&"\r\n").join(&"|");
+                    shown.push(lines.split(&("127.0.0.1:" + port.display())).join(&"HOST"));
+                }
+                shown
+            }
+            Err(e) => panic(e.message()),
+        }
+    }
+}
+
+fn canned(answers: Vec<string>) -> Canned {
+    let listener = net::listen_on(&"127.0.0.1", 0).unwrap();
+    let port = listener.port();
+    let done = spawn {
+        let mut requests: Vec<string> = Vec::new();
+        for answer in answers {
+            let stream = listener.accept().unwrap();
+            stream.set_deadline(time::Duration::seconds(10));
+            requests.push(read_one_request(&stream));
+            stream.write_string(&answer).unwrap();
+        }
+        requests
+    };
+    Canned { port: port, done: done }
+}
+
+fn one(answer: string) -> Canned {
+    let mut answers: Vec<string> = Vec::new();
+    answers.push(answer);
+    canned(answers)
+}
+
+fn two(first: string, second: string) -> Canned {
+    let mut answers: Vec<string> = Vec::new();
+    answers.push(first);
+    answers.push(second);
+    canned(answers)
+}
+
+/// One request, whose body has the length that its headers say.
+fn read_one_request(stream: &net::Stream) -> string {
+    let mut text = "";
+    loop {
+        match text.find(&"\r\n\r\n") {
+            Some(end) => {
+                if text.len() >= end + 4 + body_length(&text) {
+                    return text;
+                }
+            }
+            None => {}
+        }
+        let more = stream.read_string(65536).unwrap();
+        if more.len() == 0 {
+            return text;
+        }
+        text = text + more;
+    }
+}
+
+fn body_length(head: &string) -> i64 {
+    for line in head.split(&"\r\n") {
+        if line.starts_with(&"content-length: ") {
+            return line.split(&": ")[1].parse_int().unwrap();
+        }
+    }
+    0
+}
+
+const OK: string = "HTTP/1.1 200 OK\r\n";
+
+/// The body that a client reads from this answer, or why it can't.
+fn body_of(answer: string) -> string {
+    let server = one(answer);
+    let text = match get(server.url("/")) {
+        Ok(reply) => {
+            let mut reply = reply;
+            reply.text()
+        }
+        Err(e) => Err(e),
+    };
+    server.requests();
+    match text {
+        Ok(text) => text,
+        Err(e) => "error: " + e.message,
+    }
+}
+
+#[test]
+fn gets_a_page() {
+    let server = one(OK + "Content-Type: text/plain\r\nX-A: 1\r\nx-a: 2\r\nContent-Length: 5\r\n\r\nhello");
+    let mut reply = get(server.url("/a%20b?c=d#part")).unwrap();
+    test::assert_eq(reply.status, 200);
+    test::assert(reply.is_success());
+    test::assert_eq(reply.headers.get("CONTENT-TYPE").unwrap().clone(), "text/plain");
+    test::assert_eq(reply.headers.all("x-a").len(), 2);
+    test::assert_eq(reply.text().unwrap(), "hello");
+    test::assert_eq(reply.bytes().unwrap().len(), 0);
+    test::assert_eq(
+        server.requests()[0],
+        "GET /a%20b?c=d HTTP/1.1|host: HOST|user-agent: paco-http|connection: close||"
+    );
+}
+
+#[test]
+fn sends_a_method_headers_and_a_body() {
+    let server = one("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    let reply = Fetch::new("PUT", server.url("/item"))
+        .header("Authorization", "Bearer t")
+        .header("user-agent", "mine")
+        .header("Content-Length", "99")
+        .body("application/json", "{}".as_bytes())
+        .send()
+        .unwrap();
+    test::assert_eq(reply.status, 404);
+    test::assert(!reply.is_success());
+    test::assert_eq(
+        server.requests()[0].to_lower(),
+        "put /item http/1.1|host: host|authorization: bearer t|user-agent: mine|content-type: application/json|content-length: 2|connection: close||{}"
+    );
+}
+
+#[test]
+fn reads_every_kind_of_body() {
+    test::assert_eq(body_of(OK + "\r\nuntil the end"), "until the end");
+    test::assert_eq(body_of(OK + "Content-Length: 3\r\n\r\nabcdef"), "abc");
+    test::assert_eq(body_of(OK + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n"), "abc0123456789");
+    test::assert_eq(body_of("HTTP/1.1 204 No Content\r\n\r\n"), "");
+    test::assert_eq(body_of("HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n"), "");
+    test::assert_eq(body_of("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + OK + "\r\nreal"), "real");
+}
+
+#[test]
+fn an_answer_cut_short_is_an_error() {
+    test::assert(body_of(OK + "Content-Length: 9\r\n\r\nabc").starts_with(&"error: "));
+    test::assert(body_of(OK + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n").starts_with(&"error: "));
+    test::assert(body_of("HTTP/1.1 200 OK\r\nContent-Le").starts_with(&"error: "));
+    test::assert_eq(body_of(""), "error: the server closed the connection without an answer");
+}
+
+#[test]
+fn an_answer_that_is_not_http_is_an_error() {
+    for bad in ["hello\r\n\r\n", "HTTP/2 200 OK\r\n\r\n", "HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\n\r\n"] {
+        test::assert(body_of(bad).starts_with(&"error: "));
+    }
+    test::assert(body_of(OK + "Content-Length: 1\r\nContent-Length: 2\r\n\r\nab").starts_with(&"error: "));
+    test::assert(body_of(OK + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").starts_with(&"error: "));
+}
+
+#[test]
+fn a_head_request_has_no_body_to_wait_for() {
+    let server = one(OK + "Content-Length: 1000\r\n\r\n");
+    let mut reply = Fetch::new("HEAD", server.url("/")).send().unwrap();
+    test::assert_eq(reply.headers.get("content-length").unwrap().clone(), "1000");
+    test::assert_eq(reply.bytes().unwrap().len(), 0);
+}
+
+#[test]
+fn a_body_over_the_limit_is_an_error() {
+    let server = two(OK + "Content-Length: 5\r\n\r\nabcde", OK + "\r\nabcde");
+    let limited = |path: string| {
+        let mut reply = Fetch::new("GET", server.url(path)).max_body(4).send().unwrap();
+        match reply.bytes() {
+            Ok(_) => false,
+            Err(e) => match e.kind {
+                ErrorKind::TooLarge => true,
+                _ => false,
+            },
+        }
+    };
+    test::assert(limited("/length"));
+    test::assert(limited("/end"));
+}
+
+#[test]
+fn reads_a_body_in_pieces() {
+    let server = one(OK + "Transfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n2\r\nfg\r\n0\r\n\r\n");
+    let mut reply = get(server.url("/")).unwrap();
+    let mut total = 0;
+    loop {
+        let piece = reply.read(2).unwrap();
+        if piece.len() == 0 {
+            break;
+        }
+        test::assert(piece.len() <= 2);
+        total += piece.len();
+    }
+    test::assert_eq(total, 7);
+    test::assert_eq(reply.read(2).unwrap().len(), 0);
+}
+
+fn moved(status: i64, location: string) -> string {
+    "HTTP/1.1 " + status.display() + " Moved\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n"
+}
+
+/// The second request of a `method` whose first answer is a redirect.
+fn followed(method: string, status: i64) -> string {
+    let server = two(moved(status, "../next?x=1"), OK + "\r\n");
+    let reply = Fetch::new(method, server.url("/a/b/c")).body("text/plain", "hi".as_bytes()).send().unwrap();
+    test::assert_eq(reply.status, 200);
+    let request = server.requests()[1].clone();
+    let parts = request.split(&"|");
+    parts[0] + "|" + parts[parts.len() - 1]
+}
+
+#[test]
+fn follows_a_redirect() {
+    test::assert_eq(followed("POST", 301), "GET /a/next?x=1 HTTP/1.1|");
+    test::assert_eq(followed("POST", 302), "GET /a/next?x=1 HTTP/1.1|");
+    test::assert_eq(followed("PUT", 303), "GET /a/next?x=1 HTTP/1.1|");
+    test::assert_eq(followed("PUT", 302), "PUT /a/next?x=1 HTTP/1.1|hi");
+    test::assert_eq(followed("POST", 307), "POST /a/next?x=1 HTTP/1.1|hi");
+    test::assert_eq(followed("POST", 308), "POST /a/next?x=1 HTTP/1.1|hi");
+}
+
+#[test]
+fn a_redirect_to_another_server_leaves_the_secrets_behind() {
+    let other = one(OK + "\r\nother");
+    let server = two(moved(302, "/same"), moved(302, other.url("/")));
+    let mut reply = Fetch::new("GET", server.url("/"))
+        .header("Authorization", "secret")
+        .header("Cookie", "secret")
+        .header("X-Kept", "yes")
+        .send()
+        .unwrap();
+    test::assert_eq(reply.text().unwrap(), "other");
+    test::assert_eq(server.requests()[1].split(&"secret").len(), 3);
+    let last = other.requests()[0].to_lower();
+    test::assert(!last.contains(&"secret"));
+    test::assert(last.contains(&"|x-kept: yes|"));
+}
+
+#[test]
+fn gives_up_after_too_many_redirects() {
+    let server = two(moved(302, "/"), moved(302, "/"));
+    match Fetch::new("GET", server.url("/")).redirects(1).send() {
+        Ok(_) => panic("it went on"),
+        Err(e) => test::assert_eq(e.message, "gave up after 1 redirects"),
+    }
+    let first = one(moved(302, "/"));
+    test::assert_eq(Fetch::new("GET", first.url("/")).redirects(0).send().unwrap().status, 302);
+    let nowhere = one("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n");
+    test::assert_eq(get(nowhere.url("/")).unwrap().status, 302);
+    let strange = one(moved(302, "ftp://example.com/"));
+    test::assert(get(strange.url("/")).is_err());
+}
+
+/// How a `Fetch` that has 100 ms fails with a server that does this.
+fn time_taken(serve: move fn(net::Stream)) -> u64 {
+    let listener = net::listen_on(&"127.0.0.1", 0).unwrap();
+    let url = "http://127.0.0.1:" + listener.port().display() + "/";
+    let done = spawn { serve(listener.accept().unwrap()) };
+    let start = time::Instant::now();
+    let result = match Fetch::new("GET", url).timeout(time::Duration::millis(100)).send() {
+        Ok(reply) => {
+            let mut reply = reply;
+            reply.bytes()
+        }
+        Err(e) => Err(e),
+    };
+    let taken = start.elapsed().as_millis();
+    match result {
+        Ok(_) => panic("it did not give up"),
+        Err(e) => test::assert(e.timed_out(), e.message),
+    }
+    test::assert(done.join().is_ok());
+    taken
+}
+
+#[test]
+fn a_slow_server_is_given_up_on() {
+    let silent = time_taken(move |stream| time::sleep(time::Duration::millis(400)));
+    test::assert(silent >= 100 && silent < 300, silent.display());
+    // Always some progress, but never the end.
+    let dripping = time_taken(move |stream| {
+        let _ = stream.write_string(&(OK + "\r\n"));
+        for _ in 0..20 {
+            let _ = stream.write_string(&"x");
+            time::sleep(time::Duration::millis(20));
+        }
+    });
+    test::assert(dripping >= 100 && dripping < 300, dripping.display());
+}
+
+#[test]
+fn goes_through_a_proxy() {
+    let proxy = one(OK + "\r\nproxied");
+    let mut reply = Fetch::new("GET", "http://example.com/a?b").proxy(proxy.url("/")).send().unwrap();
+    test::assert_eq(reply.text().unwrap(), "proxied");
+    test::assert_eq(
+        proxy.requests()[0],
+        "GET http://example.com/a?b HTTP/1.1|host: example.com|user-agent: paco-http|connection: close||"
+    );
+    let refusing = one("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+    match Fetch::new("GET", "https://example.com/").proxy(refusing.url("/")).send() {
+        Ok(_) => panic("it got through"),
+        Err(e) => test::assert_eq(e.message, "the proxy answered 403 Forbidden"),
+    }
+    test::assert_eq(refusing.requests()[0], "CONNECT example.com:443 HTTP/1.1|host: example.com:443||");
+}
+
+#[test]
+fn refuses_what_it_cannot_send() {
+    test::assert(get("example.com").is_err());
+    test::assert(get("ftp://example.com/").is_err());
+    test::assert(get("http://example.com/a b").is_err());
+    test::assert(Fetch::new("BAD METHOD", "http://example.com/").send().is_err());
+    test::assert(Fetch::new("CONNECT", "http://example.com/").send().is_err());
+    test::assert(Fetch::new("GET", "http://example.com/").header("x", "a\r\nb: c").send().is_err());
+    test::assert(Fetch::new("GET", "http://example.com/").header("a b", "c").send().is_err());
+}
+
+#[test]
+fn https_needs_a_tls_server() {
+    let plain = one("this is not TLS\r\n");
+    let url = "https://127.0.0.1:" + plain.port.display() + "/";
+    test::assert(Fetch::new("GET", url).timeout(time::Duration::seconds(5)).send().is_err());
+}
