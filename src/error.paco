@@ -1,6 +1,7 @@
 module http;
 
 use stdlib::io;
+
 use stdlib::net;
 
 /// What went wrong, for a program that decides by it.
@@ -59,18 +60,18 @@ methods Error: From<net::NetError> {
             io::ErrorKind::TimedOut => 408,
             _ => 0,
         };
-        Error { kind: ErrorKind::Network(e.kind), message: e.message, status: status }
+        Error { kind: ErrorKind::Network(e.kind), message: e.message, status }
     }
 }
 
 fn malformed(message: string) -> Error {
-    Error { kind: ErrorKind::Malformed, message: message, status: 400 }
+    Error { kind: ErrorKind::Malformed, message, status: 400 }
 }
 
 fn too_large(message: string, status: i64) -> Error {
-    Error { kind: ErrorKind::TooLarge, message: message, status: status }
+    Error { kind: ErrorKind::TooLarge, message, status }
 }
 
 fn unsupported(message: string, status: i64) -> Error {
-    Error { kind: ErrorKind::Malformed, message: message, status: status }
+    Error { kind: ErrorKind::Malformed, message, status }
 }

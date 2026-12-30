@@ -1,0 +1,27 @@
+module hello;
+
+use github.com/pacolang/http;
+use stdlib::net;
+
+fn hello(request: &mut http::Request) -> http::Response {
+    http::Response::text("Hello, " + request.param("name").clone() + "!")
+}
+
+/// Starts a server, asks it for a page and stops it.
+fn main() {
+    let listener = net::listen_on(&"127.0.0.1", 0).unwrap();
+    let url = "http://127.0.0.1:" + listener.port().display() + "/hello/Paco";
+    let routes = http::Router::new().get("/hello/{name}", hello);
+    let server = http::Server::new(routes.handler(), http::Options::new());
+    let running = server.clone();
+    let done = spawn { running.serve(listener) };
+
+    let mut reply = http::get(url).unwrap();
+    print(reply.status.display() + " " + reply.text().unwrap());
+
+    server.stop();
+    match done.join() {
+        Ok(result) => print(if result.is_ok() { "stopped" } else { "cut" }),
+        Err(e) => print(e.message()),
+    }
+}

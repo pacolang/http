@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: http
+
+      - name: Checkout the compiler
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: pacolang/paco
+          ref: bugfix/564
+          path: paco
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: |
+            paco/compiler -> target
+            paco/runtime -> target
+
+      - name: Build the compiler
+        working-directory: paco/compiler
+        run: |
+          rustup show
+          cargo build -p paco-driver --no-default-features
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+
+      - name: Test
+        working-directory: http
+        run: paco test
+
+      # As a dependency: a server and a client in one program, and a TLS connection.
+      - name: Examples
+        working-directory: http/examples
+        run: |
+          paco run hello/main.paco
+          paco run get/main.paco -- https://raw.githubusercontent.com/pacolang/paco/main/LICENSE | grep -m1 "Apache License"

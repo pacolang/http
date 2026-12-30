@@ -1,0 +1,25 @@
+module get;
+
+use github.com/pacolang/http;
+use stdlib::env;
+
+fn page(url: string) -> Result<string, http::Error> {
+    let mut reply = http::get(url)?;
+    reply.text()
+}
+
+/// Prints the page at the address it is given.
+fn main() {
+    let args = env::args();
+    if args.len() < 2 {
+        print("usage: get <url>");
+        env::exit(2);
+    }
+    match page(args[1].clone()) {
+        Ok(text) => print(text),
+        Err(e) => {
+            print("error: " + e.message);
+            env::exit(1);
+        }
+    }
+}
