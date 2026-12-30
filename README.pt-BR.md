@@ -71,7 +71,7 @@ let running = server.clone();
 let done = spawn { running.serve(listener) };
 // ...
 server.stop();      // no new connections
-done.join();        // the requests in progress were answered
+let _ = done.join(); // the requests in progress were answered
 ```
 
 ### Limites
