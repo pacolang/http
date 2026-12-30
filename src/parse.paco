@@ -1,0 +1,323 @@
+module http;
+
+use stdlib::string;
+
+// Everything in this file turns bytes into a result without any I/O.
+
+const TAB: i64 = 9;
+const LF: i64 = 10;
+const CR: i64 = 13;
+const SPACE: i64 = 32;
+const COLON: i64 = 58;
+const SEMICOLON: i64 = 59;
+
+/// How much of a head is accepted.
+#[derive(Copy)]
+struct HeadLimits {
+    line: i64,
+    bytes: i64,
+    fields: i64,
+}
+
+/// The search for the empty line that ends a head, which goes on from where
+/// it stopped as more bytes arrive.
+struct HeadScan {
+    /// How many bytes were looked at.
+    at: i64,
+    in_first_line: bool,
+
+    fn new() -> HeadScan {
+        HeadScan { at: 0, in_first_line: true }
+    }
+
+    /// The length of the head that starts at `start`, its empty line
+    /// included, or `None` when `bytes[start..end]` doesn't have all of it.
+    /// A line break that isn't CR LF is an error at once.
+    fn find(&mut self, bytes: &[]u8, start: i64, end: i64, limits: HeadLimits) -> Result<Option<i64>, Error> {
+        while start + self.at < end {
+            let i = start + self.at;
+            let b = bytes[i] as i64;
+            let after_cr = self.at > 0 && bytes[i - 1] as i64 == CR;
+            if after_cr != (b == LF) {
+                return Err(malformed("a line does not end with CR LF"));
+            }
+            self.at += 1;
+            if b == LF {
+                self.in_first_line = false;
+                if self.at >= 4 && bytes[i - 2] as i64 == LF {
+                    return Ok(Some(self.at));
+                }
+            }
+            if self.in_first_line && self.at > limits.line + 1 {
+                return Err(too_large("the first line is too long", 414));
+            }
+            if self.at > limits.bytes {
+                return Err(too_large("the headers are too long", 431));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct RequestHead {
+    method: string,
+    target: string,
+    /// The `x` of `HTTP/1.x`.
+    minor: i64,
+    headers: Headers,
+}
+
+struct ResponseHead {
+    status: i64,
+    minor: i64,
+    headers: Headers,
+}
+
+/// Reads the head in `bytes[start..end]`, which `HeadScan` found.
+fn parse_request_head(bytes: &[]u8, start: i64, end: i64, max_fields: i64) -> Result<RequestHead, Error> {
+    let line_end = find_byte(bytes, start, end, CR);
+    let first = find_byte(bytes, start, line_end, SPACE);
+    if !is_token(bytes, start, first) {
+        return Err(malformed("the request line has no method"));
+    }
+    let second = find_byte(bytes, first + 1, line_end, SPACE);
+    if second >= line_end {
+        return Err(malformed("the request line has no version"));
+    }
+    if !is_visible(bytes, first + 1, second) {
+        return Err(malformed("the request target has a character that must be percent-encoded"));
+    }
+    let minor = parse_version(bytes, second + 1, line_end)?;
+    let headers = parse_fields(bytes, line_end + 2, end, max_fields)?;
+    Ok(RequestHead {
+        method: ascii(bytes, start, first),
+        target: ascii(bytes, first + 1, second),
+        minor: minor,
+        headers: headers
+    })
+}
+
+fn parse_response_head(bytes: &[]u8, start: i64, end: i64, max_fields: i64) -> Result<ResponseHead, Error> {
+    let line_end = find_byte(bytes, start, end, CR);
+    let version_end = find_byte(bytes, start, line_end, SPACE);
+    let minor = parse_version(bytes, start, version_end)?;
+    let code = version_end + 1;
+    let after = code + 3;
+    if after > line_end || (after < line_end && bytes[after] as i64 != SPACE) {
+        return Err(malformed("the status line has no status"));
+    }
+    let status = match parse_digits(bytes, code, after) {
+        Some(n) => n,
+        None => return Err(malformed("the status is not a number")),
+    };
+    if status < 100 {
+        return Err(malformed("the status is below 100"));
+    }
+    let headers = parse_fields(bytes, line_end + 2, end, max_fields)?;
+    Ok(ResponseHead { status: status, minor: minor, headers: headers })
+}
+
+/// The minor version of an HTTP/1 version.
+fn parse_version(bytes: &[]u8, start: i64, end: i64) -> Result<i64, Error> {
+    let shape = "HTTP/".as_bytes();
+    let mut fits = end - start == 8 && bytes[start + 6] as i64 == 46;
+    if fits {
+        for i in 0..5 {
+            fits = fits && bytes[start + i] == shape[i];
+        }
+        fits = fits && is_digit(bytes[start + 5] as i64) && is_digit(bytes[start + 7] as i64);
+    }
+    if !fits {
+        return Err(malformed("the first line has no HTTP version"));
+    }
+    if bytes[start + 5] as i64 != 49 {
+        return Err(unsupported("only HTTP/1.0 and HTTP/1.1 are supported", 505));
+    }
+    Ok(if bytes[start + 7] as i64 == 48 { 0 } else { 1 })
+}
+
+/// Reads header lines from `at` up to the empty line that ends them.
+fn parse_fields(bytes: &[]u8, at: i64, end: i64, max_fields: i64) -> Result<Headers, Error> {
+    let mut headers = Headers::new();
+    let mut at = at;
+    while at < end && bytes[at] as i64 != CR {
+        if headers.len() == max_fields {
+            return Err(too_large("there are too many headers", 431));
+        }
+        let line_end = find_byte(bytes, at, end, CR);
+        let colon = find_byte(bytes, at, line_end, COLON);
+        if colon == line_end || !is_token(bytes, at, colon) {
+            return Err(malformed("a header line has no valid name"));
+        }
+        let mut from = colon + 1;
+        let mut to = line_end;
+        while from < to && is_blank(bytes[from] as i64) {
+            from += 1;
+        }
+        while to > from && is_blank(bytes[to - 1] as i64) {
+            to -= 1;
+        }
+        for i in from..to {
+            if !is_value_byte(bytes[i] as i64) {
+                return Err(malformed("a header value has a control character"));
+            }
+        }
+        headers.push(ascii(bytes, at, colon).to_lower(), text_or_latin1(bytes, from, to));
+        at = line_end + 2;
+    }
+    Ok(headers)
+}
+
+/// How the length of a body is known.
+enum Framing {
+    Length(i64),
+    Chunked,
+    /// The body goes on until the connection closes.
+    UntilClose,
+}
+
+fn request_framing(headers: &Headers, minor: i64) -> Result<Framing, Error> {
+    if minor == 0 && headers.has("transfer-encoding") {
+        return Err(malformed("HTTP/1.0 has no Transfer-Encoding"));
+    }
+    Ok(body_framing(headers)?.unwrap_or(Framing::Length(0)))
+}
+
+fn response_framing(method: &string, status: i64, headers: &Headers) -> Result<Framing, Error> {
+    if *method == "HEAD" || !allows_body(status) {
+        return Ok(Framing::Length(0));
+    }
+    Ok(body_framing(headers)?.unwrap_or(Framing::UntilClose))
+}
+
+/// What the headers say about the body, when they say anything. Two answers
+/// are an error, because the next one to read the message could pick the other.
+fn body_framing(headers: &Headers) -> Result<Option<Framing>, Error> {
+    let encodings = headers.all("transfer-encoding");
+    let lengths = headers.all("content-length");
+    if encodings.len() > 0 && lengths.len() > 0 {
+        return Err(malformed("both Content-Length and Transfer-Encoding are given"));
+    }
+    if encodings.len() > 1 || lengths.len() > 1 {
+        return Err(malformed("the length of the body is given twice"));
+    }
+    if encodings.len() == 1 {
+        if encodings[0].to_lower() != "chunked" {
+            return Err(unsupported("the only Transfer-Encoding supported is chunked", 501));
+        }
+        return Ok(Some(Framing::Chunked));
+    }
+    if lengths.len() == 0 {
+        return Ok(None);
+    }
+    let digits = lengths[0].as_bytes();
+    match parse_digits(&digits, 0, digits.len()) {
+        Some(n) => Ok(Some(Framing::Length(n))),
+        None => Err(malformed("Content-Length is not a number")),
+    }
+}
+
+/// Whether an answer with this status may have a body.
+fn allows_body(status: i64) -> bool {
+    status >= 200 && status != 204 && status != 304
+}
+
+/// The size in a chunk's first line, `bytes[start..end]` without its CR LF.
+fn parse_chunk_size(bytes: &[]u8, start: i64, end: i64) -> Result<i64, Error> {
+    let mut digits_end = start;
+    let mut size = 0;
+    while digits_end < end {
+        let digit = hex_digit(bytes[digits_end] as i64);
+        if digit < 0 {
+            break;
+        }
+        if digits_end - start == 15 {
+            return Err(malformed("a chunk is too large"));
+        }
+        size = size * 16 + digit;
+        digits_end += 1;
+    }
+    let mut extension = digits_end;
+    while extension < end && is_blank(bytes[extension] as i64) {
+        extension += 1;
+    }
+    let ends_well = digits_end == end || (extension < end && bytes[extension] as i64 == SEMICOLON);
+    if digits_end == start || !ends_well {
+        return Err(malformed("a chunk has no valid size"));
+    }
+    Ok(size)
+}
+
+/// `bytes[start..end]` as a number, when it is one to eighteen digits.
+fn parse_digits(bytes: &[]u8, start: i64, end: i64) -> Option<i64> {
+    if start >= end || end - start > 18 {
+        return None;
+    }
+    let mut n = 0;
+    for i in start..end {
+        let b = bytes[i] as i64;
+        if !is_digit(b) {
+            return None;
+        }
+        n = n * 10 + b - 48;
+    }
+    Some(n)
+}
+
+/// The value of a hexadecimal digit, or -1.
+fn hex_digit(b: i64) -> i64 {
+    if is_digit(b) {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        -1
+    }
+}
+
+/// Where `wanted` first is in `bytes[start..end]`, or `end`.
+fn find_byte(bytes: &[]u8, start: i64, end: i64, wanted: i64) -> i64 {
+    let mut i = start;
+    while i < end && bytes[i] as i64 != wanted {
+        i += 1;
+    }
+    i
+}
+
+/// Whether there is something, and it has no space, control character or
+/// byte outside ASCII.
+fn is_visible(bytes: &[]u8, start: i64, end: i64) -> bool {
+    for i in start..end {
+        let b = bytes[i] as i64;
+        if b <= SPACE || b >= 127 {
+            return false;
+        }
+    }
+    start < end
+}
+
+fn is_blank(b: i64) -> bool {
+    b == SPACE || b == TAB
+}
+
+/// Bytes that were already checked to be ASCII.
+fn ascii(bytes: &[]u8, start: i64, end: i64) -> string {
+    string_from_bytes(bytes, start, end).unwrap_or("")
+}
+
+/// A header value. HTTP leaves the meaning of bytes outside ASCII open: they
+/// are UTF-8 today, and were Latin-1 before.
+fn text_or_latin1(bytes: &[]u8, start: i64, end: i64) -> string {
+    match string_from_bytes(bytes, start, end) {
+        Some(text) => text,
+        None => {
+            let mut text = StringBuf::new();
+            for i in start..end {
+                text.push(bytes[i] as char);
+            }
+            text.to_string()
+        }
+    }
+}

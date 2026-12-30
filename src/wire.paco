@@ -1,0 +1,290 @@
+module http;
+
+use stdlib::net;
+use stdlib::time;
+
+const READ_SIZE: i64 = 16384;
+const MAX_CHUNK_LINE: i64 = 4096;
+
+/// Bytes that arrive a piece at a time.
+struct Bytes {
+    data: []u8,
+    len: i64,
+
+    fn new() -> Bytes {
+        Bytes { data: slice_of_zeros<u8>(0), len: 0 }
+    }
+
+    fn push(&mut self, piece: []u8) {
+        if self.len == 0 {
+            self.len = piece.len();
+            self.data = piece;
+            return;
+        }
+        let needed = self.len + piece.len();
+        if needed > self.data.len() {
+            let doubled = self.data.len() * 2;
+            self.data = copied(&self.data, 0, self.len, if doubled > needed { doubled } else { needed });
+        }
+        for i in 0..piece.len() {
+            self.data[self.len + i] = piece[i];
+        }
+        self.len = needed;
+    }
+
+    fn take(self) -> []u8 {
+        if self.len == self.data.len() {
+            return self.data;
+        }
+        copied(&self.data, 0, self.len, self.len)
+    }
+}
+
+/// A new slice of `size` that starts with `bytes[start..end]`.
+fn copied(bytes: &[]u8, start: i64, end: i64, size: i64) -> []u8 {
+    let mut copy: []u8 = slice_of_zeros<u8>(size);
+    for i in start..end {
+        copy[i - start] = bytes[i];
+    }
+    copy
+}
+
+/// A connection, and what was read from it before it was needed.
+struct Wire {
+    stream: Arc<net::Stream>,
+    held: Bytes,
+    /// Where what wasn't used yet starts in `held`.
+    at: i64,
+
+    fn new(stream: Arc<net::Stream>) -> Wire {
+        Wire { stream: stream, held: Bytes::new(), at: 0 }
+    }
+
+    fn held_len(&self) -> i64 {
+        self.held.len - self.at
+    }
+
+    /// Reads more. False means the other side sends nothing else.
+    fn fill(&mut self) -> Result<bool, Error> {
+        let piece = self.stream.read(READ_SIZE)?;
+        let more = piece.len() > 0;
+        if self.at > 0 {
+            let rest = copied(&self.held.data, self.at, self.held.len, self.held_len());
+            self.held = Bytes { len: rest.len(), data: rest };
+            self.at = 0;
+        }
+        self.held.push(piece);
+        Ok(more)
+    }
+
+    /// At most `max` bytes; none at the end of the connection.
+    fn read(&mut self, max: i64) -> Result<[]u8, Error> {
+        if self.held_len() == 0 {
+            return Ok(self.stream.read(max)?);
+        }
+        let len = if self.held_len() < max { self.held_len() } else { max };
+        let piece = copied(&self.held.data, self.at, self.at + len, len);
+        self.skip(len);
+        Ok(piece)
+    }
+
+    fn skip(&mut self, len: i64) {
+        self.at += len;
+        if self.held_len() == 0 {
+            self.held = Bytes::new();
+            self.at = 0;
+        }
+    }
+
+    /// Waits for a whole head. Its length, or `None` when the connection
+    /// ended before its first byte.
+    fn read_head(&mut self, limits: HeadLimits) -> Result<Option<i64>, Error> {
+        let mut scan = HeadScan::new();
+        loop {
+            match scan.find(&self.held.data, self.at, self.held.len, limits)? {
+                Some(len) => return Ok(Some(len)),
+                None => {}
+            }
+            if !self.fill()? {
+                if self.held_len() == 0 {
+                    return Ok(None);
+                }
+                return Err(malformed("the connection ended inside the headers"));
+            }
+        }
+    }
+
+    /// Drops one empty line, which some clients send after a body.
+    fn skip_empty_line(&mut self) -> Result<(), Error> {
+        while self.held_len() < 2 {
+            if self.held_len() == 1 && self.held.data[self.at] as i64 != CR {
+                return Ok(());
+            }
+            if !self.fill()? {
+                return Ok(());
+            }
+        }
+        if self.held.data[self.at] as i64 == CR && self.held.data[self.at + 1] as i64 == LF {
+            self.skip(2);
+        }
+        Ok(())
+    }
+
+    /// The length of the next line without its CR LF, which is then in
+    /// `held`.
+    fn read_line(&mut self, max: i64) -> Result<i64, Error> {
+        let mut looked_at = 0;
+        loop {
+            let end = find_byte(&self.held.data, self.at + looked_at, self.held.len, LF);
+            looked_at = end - self.at;
+            if looked_at > max + 1 {
+                return Err(malformed("a line in the body is too long"));
+            }
+            if end < self.held.len {
+                let cr = find_byte(&self.held.data, self.at, end, CR);
+                if cr != end - 1 {
+                    return Err(malformed("a line does not end with CR LF"));
+                }
+                return Ok(looked_at - 1);
+            }
+            if !self.fill()? {
+                return Err(ended_early());
+            }
+        }
+    }
+}
+
+fn ended_early() -> Error {
+    malformed("the connection ended inside the body")
+}
+
+/// How far a body was read.
+struct Body {
+    framing: Framing,
+    /// What is left of the body, or of the chunk.
+    left: i64,
+    in_chunks: bool,
+    done: bool,
+    /// Whether reading failed, so that what follows can't be trusted.
+    broken: bool,
+    /// How many bytes were given out.
+    taken: i64,
+
+    fn new(framing: Framing) -> Body {
+        let left = match &framing {
+            Framing::Length(n) => *n,
+            _ => 0,
+        };
+        let done = match &framing {
+            Framing::Length(n) => *n == 0,
+            _ => false,
+        };
+        Body { framing: framing, left: left, in_chunks: false, done: done, broken: false, taken: 0 }
+    }
+
+    /// The next bytes, at most `max`; none at the end. More than `limit` in
+    /// all is an error.
+    fn read(&mut self, wire: &mut Wire, max: i64, limit: i64) -> Result<[]u8, Error> {
+        if self.broken {
+            return Err(malformed("reading the body has already failed"));
+        }
+        let result = self.next(wire, max, limit);
+        match &result {
+            Ok(piece) => self.taken += piece.len(),
+            Err(_) => self.broken = true,
+        }
+        result
+    }
+
+    fn next(&mut self, wire: &mut Wire, max: i64, limit: i64) -> Result<[]u8, Error> {
+        if self.done {
+            return Ok(slice_of_zeros<u8>(0));
+        }
+        let framed = match &self.framing {
+            Framing::Chunked => {
+                if self.left == 0 {
+                    self.next_chunk(wire)?;
+                    if self.done {
+                        return Ok(slice_of_zeros<u8>(0));
+                    }
+                }
+                true
+            }
+            Framing::Length(_) => true,
+            Framing::UntilClose => false,
+        };
+        if framed && self.left > limit - self.taken {
+            return Err(over_limit(limit));
+        }
+        let piece = wire.read(if framed && self.left < max { self.left } else { max })?;
+        if framed {
+            if piece.len() == 0 {
+                return Err(ended_early());
+            }
+            self.left -= piece.len();
+            self.done = self.left == 0 && !self.in_chunks;
+        } else {
+            self.done = piece.len() == 0;
+            if piece.len() > limit - self.taken {
+                return Err(over_limit(limit));
+            }
+        }
+        Ok(piece)
+    }
+
+    /// Reads up to the data of the next chunk, or to the end of the body.
+    fn next_chunk(&mut self, wire: &mut Wire) -> Result<(), Error> {
+        if self.in_chunks {
+            wire.read_line(0)?;
+            wire.skip(2);
+        }
+        self.in_chunks = true;
+        let len = wire.read_line(MAX_CHUNK_LINE)?;
+        self.left = parse_chunk_size(&wire.held.data, wire.at, wire.at + len)?;
+        wire.skip(len + 2);
+        if self.left > 0 {
+            return Ok(());
+        }
+        // The trailers say nothing this library uses. They still have to be
+        // headers, and few.
+        for _ in 0..100 {
+            let len = wire.read_line(MAX_CHUNK_LINE)?;
+            if len > 0 {
+                parse_fields(&wire.held.data, wire.at, wire.at + len + 2, 1)?;
+            }
+            wire.skip(len + 2);
+            if len == 0 {
+                self.done = true;
+                return Ok(());
+            }
+        }
+        Err(malformed("there are too many trailers"))
+    }
+}
+
+fn over_limit(limit: i64) -> Error {
+    too_large("the body is larger than " + limit.display() + " bytes", 413)
+}
+
+/// Reads the rest of a body as one value.
+fn read_all(body: &mut Body, wire: &mut Wire, limit: i64, stall: Option<time::Duration>) -> Result<[]u8, Error> {
+    let mut all = Bytes::new();
+    loop {
+        match stall {
+            Some(limit) => wire.stream.set_deadline(limit),
+            None => {}
+        }
+        let piece = body.read(wire, READ_SIZE, limit)?;
+        if piece.len() == 0 {
+            return Ok(all.take());
+        }
+        all.push(piece);
+    }
+}
+
+fn as_text(bytes: &[]u8) -> Result<string, Error> {
+    match string_from_bytes(bytes, 0, bytes.len()) {
+        Some(text) => Ok(text),
+        None => Err(Error { kind: ErrorKind::NotText, message: "the body is not UTF-8 text", status: 400 }),
+    }
+}

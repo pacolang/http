@@ -1,0 +1,192 @@
+module http;
+
+use stdlib::string;
+
+/// One place in the tree of routes: what may follow the segments before it.
+struct Node {
+    literals: Map<string, i64>,
+    param: Option<i64>,
+    routes: Vec<Route>,
+}
+
+struct Route {
+    method: string,
+    names: Vec<string>,
+    handler: move fn(&mut Request) -> Response,
+}
+
+/// Picks a handler by method and path.
+///
+/// A pattern is a path whose segments are either text, which must match as it
+/// is once decoded, or `{name}`, which matches one whole segment and is read
+/// with `Request::param`. Text wins over `{name}`, from the left. `GET` routes
+/// answer `HEAD` too. A path no route has is 404, and one that other methods
+/// have is 405.
+///
+/// A pattern that isn't valid, and two routes that match the same requests,
+/// are bugs in the program and panic when they are added.
+pub struct Router {
+    nodes: Vec<Node>,
+
+    pub fn new() -> Router {
+        let mut nodes: Vec<Node> = Vec::new();
+        nodes.push(new_node());
+        Router { nodes: nodes }
+    }
+
+    pub fn get(self, pattern: string, handler: move fn(&mut Request) -> Response) -> Router {
+        self.route("GET", pattern, handler)
+    }
+
+    pub fn post(self, pattern: string, handler: move fn(&mut Request) -> Response) -> Router {
+        self.route("POST", pattern, handler)
+    }
+
+    pub fn put(self, pattern: string, handler: move fn(&mut Request) -> Response) -> Router {
+        self.route("PUT", pattern, handler)
+    }
+
+    pub fn delete(self, pattern: string, handler: move fn(&mut Request) -> Response) -> Router {
+        self.route("DELETE", pattern, handler)
+    }
+
+    /// Adds a route for any method.
+    pub fn route(self, method: string, pattern: string, handler: move fn(&mut Request) -> Response) -> Router {
+        let mut router = self;
+        if !pattern.starts_with(&"/") {
+            panic("http: the route `" + pattern + "` does not start with `/`");
+        }
+        let mut names: Vec<string> = Vec::new();
+        let mut at = 0;
+        for segment in after(&pattern, 1).split(&"/") {
+            if segment.starts_with(&"{") && segment.ends_with(&"}") && segment.len() > 2 {
+                let name = segment.get(1, segment.len() - 1).unwrap_or("");
+                if names.contains(&name) {
+                    panic("http: the route `" + pattern + "` has two parameters called `" + name + "`");
+                }
+                names.push(name);
+                at = router.param_after(at);
+            } else if segment.contains(&"{") || segment.contains(&"}") {
+                panic("http: in the route `" + pattern + "`, a parameter must be a whole segment, as in `/{name}`");
+            } else {
+                at = router.literal_after(at, segment);
+            }
+        }
+        for route in &router.nodes[at].routes {
+            if route.method == method {
+                panic("http: two routes match `" + method + " " + pattern + "`");
+            }
+        }
+        router.nodes[at].routes.push(Route { method: method, names: names, handler: handler });
+        router
+    }
+
+    /// The handler that answers with these routes.
+    pub fn handler(self) -> move fn(&mut Request) -> Response {
+        move |request| self.answer(request)
+    }
+
+    fn param_after(&mut self, at: i64) -> i64 {
+        match self.nodes[at].param {
+            Some(next) => next,
+            None => {
+                let next = self.nodes.len();
+                self.nodes.push(new_node());
+                self.nodes[at].param = Some(next);
+                next
+            }
+        }
+    }
+
+    fn literal_after(&mut self, at: i64, segment: string) -> i64 {
+        match self.nodes[at].literals.get(&segment) {
+            Some(next) => return *next,
+            None => {}
+        }
+        let next = self.nodes.len();
+        self.nodes.push(new_node());
+        self.nodes[at].literals.insert(segment, next);
+        next
+    }
+
+    fn answer(&self, request: &mut Request) -> Response {
+        let mut segments: Vec<string> = Vec::new();
+        for part in after(&request.path, 1).split(&"/") {
+            match decode(&part) {
+                Some(segment) => segments.push(segment),
+                None => return malformed("the path is not valid percent-encoded text").response(),
+            }
+        }
+        let mut allowed: Vec<string> = Vec::new();
+        let mut values: Vec<string> = Vec::new();
+        match self.find(0, &segments, 0, &request.method, &mut values, &mut allowed) {
+            Some(route) => {
+                request.params.clear();
+                for i in 0..values.len() {
+                    request.params.push((route.names[i].clone(), values[i].clone()));
+                }
+                (route.handler)(request)
+            }
+            None => {
+                if allowed.is_empty() {
+                    return Response::status(404);
+                }
+                Response::status(405).with_header("allow", allowed.join(&", "))
+            }
+        }
+    }
+
+    /// The route for `segments[i..]` below the node `at`. When there is none,
+    /// `allowed` has the methods that would have matched.
+    fn find(
+        &self,
+        at: i64,
+        segments: &Vec<string>,
+        i: i64,
+        method: &string,
+        values: &mut Vec<string>,
+        allowed: &mut Vec<string>,
+    ) -> Option<&Route> {
+        let node = &self.nodes[at];
+        if i == segments.len() {
+            for route in &node.routes {
+                if route.method == *method {
+                    return Some(route);
+                }
+            }
+            for route in &node.routes {
+                if route.method == "GET" && *method == "HEAD" {
+                    return Some(route);
+                }
+                if !allowed.contains(&route.method) {
+                    allowed.push(route.method.clone());
+                }
+            }
+            return None;
+        }
+        match node.literals.get(&segments[i]) {
+            Some(next) => match self.find(*next, segments, i + 1, method, values, allowed) {
+                Some(route) => return Some(route),
+                None => {}
+            },
+            None => {}
+        }
+        match node.param {
+            // `{name}` takes a segment that has something in it.
+            Some(next) => if segments[i] != "" {
+                let before = values.len();
+                values.push(segments[i].clone());
+                match self.find(next, segments, i + 1, method, values, allowed) {
+                    Some(route) => return Some(route),
+                    None => values.truncate(before),
+                }
+            }
+            None => {}
+        }
+        None
+    }
+}
+
+fn new_node() -> Node {
+    Node { literals: Map::new(), param: None, routes: Vec::new() }
+}

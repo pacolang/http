@@ -1,0 +1,396 @@
+module http;
+
+use stdlib::io;
+use stdlib::net;
+use stdlib::time;
+
+/// The limits of a server. `Options::new` has the ones that protect it, and a
+/// program changes the fields it needs. There is no "unlimited".
+#[derive(Copy)]
+pub struct Options {
+    /// Bytes in the request line: 8 KiB.
+    pub max_request_line: i64,
+    /// Bytes in the request line and the headers together: 64 KiB.
+    pub max_head: i64,
+    /// How many headers a request may have: 100.
+    pub max_headers: i64,
+    /// Bytes in a body: 1 MiB. `Request::limit_body` changes it for one.
+    pub max_body: i64,
+    /// Connections at the same time: 10,000. The next ones wait their turn in
+    /// the operating system's queue.
+    pub max_connections: i64,
+    /// For a client to send all its headers: 10 s.
+    pub head_timeout: time::Duration,
+    /// For each piece of a body to come, or of an answer to go: 30 s.
+    pub stall_timeout: time::Duration,
+    /// For the next request on an open connection: 60 s.
+    pub idle_timeout: time::Duration,
+    /// For the requests in progress to end once the server stops: 30 s.
+    pub shutdown_timeout: time::Duration,
+
+    pub fn new() -> Options {
+        Options {
+            max_request_line: 8192,
+            max_head: 65536,
+            max_headers: 100,
+            max_body: 1048576,
+            max_connections: 10000,
+            head_timeout: time::Duration::seconds(10),
+            stall_timeout: time::Duration::seconds(30),
+            idle_timeout: time::Duration::seconds(60),
+            shutdown_timeout: time::Duration::seconds(30)
+        }
+    }
+}
+
+/// Answers the connections of `listener` with `handler`, under the default
+/// limits, until accepting fails for good. `Server` can also be stopped.
+pub fn serve(listener: net::Listener, handler: move fn(&mut Request) -> Response) -> Result<(), Error> {
+    Server::new(handler, Options::new()).serve(listener)
+}
+
+/// A server, which every `clone` shares: one task runs `serve` while another
+/// calls `stop`.
+///
+/// Each connection has its own task, and each request a task inside it: a
+/// handler that panics answers 500 and closes that connection only.
+pub struct Server {
+    shared: Arc<Shared>,
+
+    pub fn new(handler: move fn(&mut Request) -> Response, options: Options) -> Server {
+        let (enter, leave) = channel<bool>(capacity: options.max_connections);
+        Server {
+            shared: Arc::new(Shared {
+                handler: handler,
+                options: options,
+                enter: enter,
+                leave: leave,
+                state: Mutex::new(State { stopping: false, listener: None, next_id: 0, open: Map::new() })
+            })
+        }
+    }
+
+    pub fn clone(&self) -> Server {
+        Server { shared: self.shared.clone() }
+    }
+
+    /// Answers the connections of `listener`, one listener per server, until
+    /// `stop` is called. It then returns once the requests in progress are
+    /// answered. Those that take longer than `shutdown_timeout` are cut, which
+    /// is a `Network(TimedOut)` error.
+    pub fn serve(&self, listener: net::Listener) -> Result<(), Error> {
+        let listener = Arc::new(listener);
+        let already = self.shared.state.update(|state| {
+            let stopping = state.stopping;
+            state.listener = Some(listener.clone());
+            stopping
+        });
+        if already {
+            return Ok(());
+        }
+        accept_all(&self.shared, &listener)?;
+        self.drain()
+    }
+
+    /// Stops accepting, closes the connections with no request in progress,
+    /// and returns at once. `serve` returns when the others are done.
+    pub fn stop(&self) {
+        self.shared.state.update(|state| {
+            state.stopping = true;
+            match &state.listener {
+                Some(listener) => listener.close(),
+                None => {}
+            }
+            for connection in state.open.values() {
+                if !connection.status.read(|s| s.busy) {
+                    connection.stream.close();
+                }
+            }
+        });
+    }
+
+    /// Waits until no connection holds a place, by taking every place.
+    fn drain(&self) -> Result<(), Error> {
+        let start = time::Instant::now();
+        let limit = self.shared.options.shutdown_timeout;
+        let shared = self.shared.get();
+        let enter = &shared.enter;
+        for _ in 0..shared.options.max_connections {
+            let spent = start.elapsed();
+            let left = if spent.as_nanos() < limit.as_nanos() { limit.sub(spent) } else { time::Duration::nanos(0) };
+            let in_time = select {
+                _r = enter.send(true) => true,
+                timeout(left) => false,
+            };
+            if !in_time {
+                shared.state.read(|state| {
+                    for connection in state.open.values() {
+                        connection.stream.close();
+                    }
+                });
+                return Err(Error {
+                    kind: ErrorKind::Network(io::ErrorKind::TimedOut),
+                    message: "requests were still in progress when the time to stop ran out",
+                    status: 0
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Shared {
+    handler: move fn(&mut Request) -> Response,
+    options: Options,
+    /// A channel with room for one message per connection. A connection puts
+    /// one in to enter and takes one out to leave, so a full server makes
+    /// `accept` wait.
+    enter: Sender<bool>,
+    leave: Receiver<bool>,
+    state: Mutex<State>,
+}
+
+struct State {
+    stopping: bool,
+    listener: Option<Arc<net::Listener>>,
+    next_id: i64,
+    open: Map<i64, Arc<Connection>>,
+}
+
+struct Connection {
+    id: i64,
+    stream: Arc<net::Stream>,
+    status: Mutex<Status>,
+}
+
+#[derive(Copy)]
+struct Status {
+    /// Whether a request came and its answer has not been sent whole.
+    busy: bool,
+    /// Whether some of the answer may have been sent.
+    answering: bool,
+}
+
+/// A place in the server, given back when it is dropped, however the task
+/// ends.
+struct Place {
+    shared: Arc<Shared>,
+    connection: Arc<Connection>,
+
+    fn drop(&mut self) {
+        let id = self.connection.id;
+        let _ = self.shared.state.update(|state| state.open.remove(&id));
+        let _ = self.shared.leave.recv();
+    }
+}
+
+/// How long to wait after a failed `accept`, at most.
+const LONGEST_PAUSE_MS: u64 = 1000;
+
+fn accept_all(shared: &Arc<Shared>, listener: &Arc<net::Listener>) -> Result<(), Error> {
+    let mut failures = 0;
+    let mut pause: u64 = 5;
+    loop {
+        let _ = shared.enter.send(true);
+        let accepted = listener.accept();
+        match accepted {
+            Ok(stream) => {
+                failures = 0;
+                pause = 5;
+                match admit(shared, stream) {
+                    Some(place) => {
+                        spawn converse(place);
+                    }
+                    None => {
+                        let _ = shared.leave.recv();
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = shared.leave.recv();
+                if shared.state.read(|state| state.stopping) {
+                    return Ok(());
+                }
+                // Too many open files, or a client that left while it waited.
+                // Both pass, so only a long run of failures is final.
+                failures += 1;
+                if failures == 60 {
+                    return Err(Error::from(e));
+                }
+                time::sleep(time::Duration::millis(pause));
+                pause = if pause * 2 < LONGEST_PAUSE_MS { pause * 2 } else { LONGEST_PAUSE_MS };
+            }
+        }
+    }
+}
+
+/// Registers a connection, unless the server is stopping.
+fn admit(shared: &Arc<Shared>, stream: net::Stream) -> Option<Place> {
+    let stream = Arc::new(stream);
+    let (connection, stopping) = shared.state.update(|state| {
+        state.next_id += 1;
+        let status = Mutex::new(Status { busy: false, answering: false });
+        let connection = Arc::new(Connection { id: state.next_id, stream: stream.clone(), status: status });
+        if !state.stopping {
+            state.open.insert(connection.id, connection.clone());
+        }
+        (connection, state.stopping)
+    });
+    if stopping { None } else { Some(Place { shared: shared.clone(), connection: connection }) }
+}
+
+/// One connection, from its first request to its last.
+fn converse(place: Place) {
+    let shared = place.shared.clone();
+    let connection = place.connection.clone();
+    let options = shared.options;
+    let mut wire = Wire::new(connection.stream.clone());
+    let mut wait = options.head_timeout;
+    loop {
+        wire.stream.set_deadline(wait);
+        wait = options.idle_timeout;
+        if wire.held_len() == 0 {
+            match wire.fill() {
+                Ok(true) => {}
+                _ => { return; }
+            }
+        }
+        connection.status.set(Status { busy: true, answering: false });
+        let request = match read_request(wire, &options) {
+            Ok(request) => match request {
+                Some(request) => request,
+                None => { return; }
+            },
+            Err(e) => {
+                refuse(&connection.stream, &e, options.stall_timeout);
+                return;
+            }
+        };
+        let task = spawn answer(shared.clone(), connection.clone(), request);
+        match task.join() {
+            Ok(rest) => match rest {
+                Some(rest) => wire = rest,
+                None => { return; }
+            },
+            Err(_) => {
+                if !connection.status.read(|status| status.answering) {
+                    refuse(&connection.stream, &panicked(), options.stall_timeout);
+                }
+                return;
+            }
+        }
+        // `stop` closes a connection that isn't busy, so it is either seen
+        // here or finds this one idle.
+        connection.status.set(Status { busy: false, answering: false });
+        if shared.state.read(|state| state.stopping) {
+            return;
+        }
+    }
+}
+
+fn panicked() -> Error {
+    Error { kind: ErrorKind::Malformed, message: "Internal Server Error", status: 500 }
+}
+
+fn read_request(wire: Wire, options: &Options) -> Result<Option<Request>, Error> {
+    let mut wire = wire;
+    wire.stream.set_deadline(options.head_timeout);
+    wire.skip_empty_line()?;
+    let limits = HeadLimits {
+        line: options.max_request_line,
+        bytes: options.max_head,
+        fields: options.max_headers
+    };
+    let len = match wire.read_head(limits)? {
+        Some(len) => len,
+        None => return Ok(None),
+    };
+    let head = parse_request_head(&wire.held.data, wire.at, wire.at + len, limits.fields)?;
+    wire.skip(len);
+    let hosts = head.headers.all("host").len();
+    if hosts > 1 || (hosts == 0 && head.minor > 0) {
+        return Err(malformed("a request has one Host header"));
+    }
+    let target = origin_form(&head.method, &head.target)?;
+    let framing = request_framing(&head.headers, head.minor)?;
+    let bytes = target.as_bytes();
+    let path_end = find_byte(&bytes, 0, bytes.len(), 63);
+    let query_at = if path_end < bytes.len() { path_end + 1 } else { path_end };
+    let waiting = head.minor > 0 && head.headers.lists("expect", &"100-continue");
+    let RequestHead { method, target: _, minor, headers } = head;
+    Ok(Some(Request {
+        path: ascii(&bytes, 0, path_end),
+        query: ascii(&bytes, query_at, bytes.len()),
+        method: method,
+        headers: headers,
+        params: Vec::new(),
+        minor: minor,
+        body: Body::new(framing),
+        max_body: options.max_body,
+        stall: options.stall_timeout,
+        waiting: waiting,
+        wire: wire
+    }))
+}
+
+/// The path and query of a request target. Clients of a proxy send a whole
+/// URL, which servers have to accept.
+fn origin_form(method: &string, target: &string) -> Result<string, Error> {
+    if *method == "CONNECT" {
+        return Err(unsupported("CONNECT is not supported", 501));
+    }
+    if target.contains(&"#") {
+        return Err(malformed("the request target has a fragment"));
+    }
+    if target.starts_with(&"/") || (*target == "*" && *method == "OPTIONS") {
+        return Ok(target.clone());
+    }
+    match Url::parse(target) {
+        Ok(url) => Ok(url.target),
+        Err(_) => Err(malformed("the request target is not a path")),
+    }
+}
+
+/// Runs the handler and sends its answer. The connection, when it can take
+/// another request.
+fn answer(shared: Arc<Shared>, connection: Arc<Connection>, request: Request) -> Option<Wire> {
+    let mut request = request;
+    let response = (shared.handler)(&mut request);
+    let whole = request.finish_body();
+    let close = !whole || request.wants_close() || response.headers.lists("connection", &"close")
+        || shared.state.read(|state| state.stopping);
+    connection.status.set(Status { busy: true, answering: true });
+    let stall = shared.options.stall_timeout;
+    match send_response(&connection.stream, &request.method, request.minor, &response, close, stall) {
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    if !whole {
+        linger(&connection.stream);
+    }
+    if close { None } else { Some(request.wire) }
+}
+
+/// Answers a request that has no handler to answer it, and ends the
+/// connection.
+fn refuse(stream: &Arc<net::Stream>, error: &Error, stall: time::Duration) {
+    if error.status == 0 {
+        return;
+    }
+    match send_response(stream, &"GET", 1, &error.response(), true, stall) {
+        Ok(_) => linger(stream),
+        Err(_) => {}
+    }
+}
+
+/// Reads for a moment what the client is still sending. Closing with bytes
+/// unread resets the connection, and the client would lose the answer.
+fn linger(stream: &Arc<net::Stream>) {
+    stream.set_deadline(time::Duration::seconds(1));
+    loop {
+        match stream.read(READ_SIZE) {
+            Ok(piece) => if piece.len() == 0 { return; },
+            Err(_) => { return; }
+        }
+    }
+}

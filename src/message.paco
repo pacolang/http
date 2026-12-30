@@ -1,0 +1,387 @@
+module http;
+
+use stdlib::net;
+use stdlib::string;
+use stdlib::time;
+
+/// What a client asked for. A handler reads the body from it, if it wants it.
+pub struct Request {
+    /// As sent: `GET`, `POST`.
+    pub method: string,
+    /// The path as sent, percent-encoded, without the query. Don't open a
+    /// file with it: it may have `..` in it.
+    pub path: string,
+    /// What follows the `?`, as sent, or an empty string.
+    pub query: string,
+    pub headers: Headers,
+    params: Vec<(string, string)>,
+    minor: i64,
+    body: Body,
+    max_body: i64,
+    stall: time::Duration,
+    /// Whether the client waits for a `100 Continue` before the body.
+    waiting: bool,
+    wire: Wire,
+
+    /// The part of the path that matched `{name}` in the route, decoded. It
+    /// may have a `/` or be `..`, if the client sent it percent-encoded.
+    /// Asking for a name the route doesn't have is a bug and panics.
+    pub fn param(&self, name: string) -> &string {
+        for (key, value) in &self.params {
+            if *key == name {
+                return value;
+            }
+        }
+        panic("http: the route has no parameter `" + name + "`")
+    }
+
+    /// The query, decoded. A broken escape is a `Malformed` error.
+    pub fn query_values(&self) -> Result<Query, Error> {
+        match Query::parse(&self.query) {
+            Some(query) => Ok(query),
+            None => Err(malformed("the query is not valid percent-encoded text")),
+        }
+    }
+
+    /// Changes how many bytes this body may have, for a route that needs
+    /// more, or less, than `Options::max_body`.
+    pub fn limit_body(&mut self, max: i64) {
+        self.max_body = max;
+    }
+
+    /// The next bytes of the body, at most `max`; none at its end. The limit
+    /// of the body counts here too.
+    pub fn read(&mut self, max: i64) -> Result<[]u8, Error> {
+        self.ask_for_body()?;
+        self.wire.stream.set_deadline(self.stall);
+        self.body.read(&mut self.wire, max, self.max_body)
+    }
+
+    /// The rest of the body.
+    pub fn bytes(&mut self) -> Result<[]u8, Error> {
+        self.ask_for_body()?;
+        read_all(&mut self.body, &mut self.wire, self.max_body, Some(self.stall))
+    }
+
+    /// The rest of the body, as UTF-8 text.
+    pub fn text(&mut self) -> Result<string, Error> {
+        as_text(&self.bytes()?)
+    }
+
+    /// The rest of the body, as a form a browser sends when it has no file.
+    pub fn form(&mut self) -> Result<Query, Error> {
+        match Query::parse(&self.text()?) {
+            Some(form) => Ok(form),
+            None => Err(malformed("the form is not valid percent-encoded text")),
+        }
+    }
+
+    fn ask_for_body(&mut self) -> Result<(), Error> {
+        if !self.waiting {
+            return Ok(());
+        }
+        if self.body.left > self.max_body {
+            self.body.broken = true;
+            return Err(over_limit(self.max_body));
+        }
+        self.waiting = false;
+        self.wire.stream.set_deadline(self.stall);
+        Ok(self.wire.stream.write_string(&"HTTP/1.1 100 Continue\r\n\r\n")?)
+    }
+
+    /// Reads what the handler left of the body, so that the next request can
+    /// be read. False when it isn't worth it, or not possible.
+    fn finish_body(&mut self) -> bool {
+        if self.body.done {
+            return true;
+        }
+        if self.waiting || self.body.broken || self.body.left > MAX_SKIPPED {
+            return false;
+        }
+        let limit = self.body.taken + MAX_SKIPPED;
+        self.wire.stream.set_deadline(self.stall);
+        while !self.body.done {
+            match self.body.read(&mut self.wire, READ_SIZE, limit) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn wants_close(&self) -> bool {
+        self.minor == 0 || self.headers.lists("connection", &"close")
+    }
+}
+
+/// How much of a body nobody read is read to keep the connection.
+const MAX_SKIPPED: i64 = 262144;
+
+enum Content {
+    Full([]u8),
+    Stream(move fn(&BodyWriter) -> Result<(), Error>),
+}
+
+/// What a handler answers.
+pub struct Response {
+    pub status: i64,
+    /// `Content-Length`, `Transfer-Encoding` and `Date` are written by the
+    /// server; it ignores the ones set here. `Connection: close` is obeyed.
+    pub headers: Headers,
+    content: Content,
+
+    /// `body`, with its media type.
+    pub fn new(content_type: string, body: []u8) -> Response {
+        let mut headers = Headers::new();
+        headers.push("content-type", content_type);
+        Response { status: 200, headers: headers, content: Content::Full(body) }
+    }
+
+    /// Plain text.
+    pub fn text(body: string) -> Response {
+        Response::new("text/plain; charset=utf-8", body.as_bytes())
+    }
+
+    pub fn html(body: string) -> Response {
+        Response::new("text/html; charset=utf-8", body.as_bytes())
+    }
+
+    /// Text that already is JSON.
+    pub fn json(body: string) -> Response {
+        Response::new("application/json", body.as_bytes())
+    }
+
+    /// Only a status: its name is the body, when it may have one.
+    pub fn status(status: i64) -> Response {
+        if allows_body(status) {
+            return Response::text(status_name(status) + "\n").with_status(status);
+        }
+        Response { status: status, headers: Headers::new(), content: Content::Full(slice_of_zeros<u8>(0)) }
+    }
+
+    /// Sends the client to `location` with 303, which is what follows a form,
+    /// or with another status set by `with_status`.
+    pub fn redirect(location: string) -> Response {
+        Response::status(303).with_header("location", location)
+    }
+
+    /// A body written while it is made, for one that is long or has no known
+    /// end. `write` runs after the handler returns, in the same task. If it
+    /// fails, the client sees that the body was cut.
+    pub fn stream(content_type: string, write: move fn(&BodyWriter) -> Result<(), Error>) -> Response {
+        let mut headers = Headers::new();
+        headers.push("content-type", content_type);
+        Response { status: 200, headers: headers, content: Content::Stream(write) }
+    }
+
+    pub fn with_status(self, status: i64) -> Response {
+        if status < 200 || status > 999 {
+            panic("http: " + status.display() + " is not the status of an answer");
+        }
+        let mut response = self;
+        response.status = status;
+        response
+    }
+
+    /// Sets a header. A name or value that can't be sent panics, which a
+    /// server answers with 500; `headers.set` gives an error instead.
+    pub fn with_header(self, name: string, value: string) -> Response {
+        let mut response = self;
+        match response.headers.set(name, value) {
+            Ok(_) => response,
+            Err(e) => panic("http: " + e.message),
+        }
+    }
+}
+
+/// Where `Response::stream` writes its body.
+pub struct BodyWriter {
+    stream: Arc<net::Stream>,
+    stall: time::Duration,
+    chunked: bool,
+    /// A `HEAD` request gets everything but the body.
+    silent: bool,
+
+    /// Sends `data` now.
+    pub fn write(&self, data: &[]u8) -> Result<(), Error> {
+        if self.silent || data.len() == 0 {
+            return Ok(());
+        }
+        if !self.chunked {
+            return send(&self.stream, data, self.stall);
+        }
+        let mut out = StringBuf::new();
+        let size = hex(data.len());
+        out.push_str(size);
+        out.push_str("\r\n");
+        send_with_head(&self.stream, &out.to_string(), data, &"\r\n", self.stall)
+    }
+
+    /// Sends text now.
+    pub fn write_string(&self, text: &string) -> Result<(), Error> {
+        self.write(&text.as_bytes())
+    }
+}
+
+fn hex(n: i64) -> string {
+    let mut digits = StringBuf::new();
+    let mut shift = 60;
+    while shift > 0 && (n >> shift) == 0 {
+        shift -= 4;
+    }
+    while shift >= 0 {
+        digits.push(hex_letter((n >> shift) & 15));
+        shift -= 4;
+    }
+    digits.to_string()
+}
+
+/// How much is written under one deadline.
+const WRITE_SIZE: i64 = 65536;
+
+fn send(stream: &Arc<net::Stream>, data: &[]u8, stall: time::Duration) -> Result<(), Error> {
+    let mut at = 0;
+    while at < data.len() {
+        let end = if at + WRITE_SIZE < data.len() { at + WRITE_SIZE } else { data.len() };
+        stream.set_deadline(stall);
+        stream.write(&data[at..end])?;
+        at = end;
+    }
+    Ok(())
+}
+
+/// Sends the three together, in one packet when they are small.
+fn send_with_head(
+    stream: &Arc<net::Stream>,
+    head: &string,
+    data: &[]u8,
+    tail: &string,
+    stall: time::Duration,
+) -> Result<(), Error> {
+    let first = head.as_bytes();
+    let last = tail.as_bytes();
+    if data.len() > WRITE_SIZE {
+        send(stream, &first, stall)?;
+        send(stream, data, stall)?;
+        return send(stream, &last, stall);
+    }
+    let mut all = copied(&first, 0, first.len(), first.len() + data.len() + last.len());
+    for i in 0..data.len() {
+        all[first.len() + i] = data[i];
+    }
+    for i in 0..last.len() {
+        all[first.len() + data.len() + i] = last[i];
+    }
+    send(stream, &all, stall)
+}
+
+/// Writes an answer. `method` and `minor` are the request's.
+fn send_response(
+    stream: &Arc<net::Stream>,
+    method: &string,
+    minor: i64,
+    response: &Response,
+    close: bool,
+    stall: time::Duration,
+) -> Result<(), Error> {
+    let mut head = StringBuf::new();
+    head.push_str("HTTP/1.1 " + response.status.display() + " " + status_name(response.status) + "\r\n");
+    for field in &response.headers.fields {
+        match field.name {
+            "content-length" | "transfer-encoding" | "connection" | "date" => {}
+            _ => head.push_str(field.name + ": " + field.value + "\r\n"),
+        }
+    }
+    head.push_str("date: " + http_date(time::SystemTime::now()) + "\r\n");
+    if close {
+        head.push_str("connection: close\r\n");
+    }
+    let silent = *method == "HEAD" || !allows_body(response.status);
+    match &response.content {
+        Content::Full(body) => {
+            if allows_body(response.status) {
+                head.push_str("content-length: " + body.len().display() + "\r\n");
+            }
+            head.push_str("\r\n");
+            let none = slice_of_zeros<u8>(0);
+            send_with_head(stream, &head.to_string(), if silent { &none } else { body }, &"", stall)
+        }
+        Content::Stream(write) => {
+            let chunked = minor > 0;
+            if chunked && allows_body(response.status) {
+                head.push_str("transfer-encoding: chunked\r\n");
+            }
+            head.push_str("\r\n");
+            send(stream, &head.to_string().as_bytes(), stall)?;
+            let writer = BodyWriter { stream: stream.clone(), stall: stall, chunked: chunked, silent: silent };
+            write(&writer)?;
+            if chunked && !silent { send(stream, &"0\r\n\r\n".as_bytes(), stall) } else { Ok(()) }
+        }
+    }
+}
+
+/// A time as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(time: time::SystemTime) -> string {
+    let seconds = time.seconds();
+    let days = seconds / 86400;
+    let left = seconds % 86400;
+    // Years that start in March, in cycles of 400: the leap day comes last.
+    let shifted = days + 719468;
+    let cycle = shifted / 146097;
+    let day_of_cycle = shifted % 146097;
+    let year_of_cycle = (day_of_cycle - day_of_cycle / 1460 + day_of_cycle / 36524 - day_of_cycle / 146096) / 365;
+    let day_of_year = day_of_cycle - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let year = year_of_cycle + cycle * 400 + if month < 10 { 0 } else { 1 };
+    let weekday = "ThuFriSatSunMonTueWed".get(days % 7 * 3, days % 7 * 3 + 3).unwrap_or("");
+    let month_name = "MarAprMayJunJulAugSepOctNovDecJanFeb".get(month * 3, month * 3 + 3).unwrap_or("");
+    weekday + ", " + two_digits(day) + " " + month_name + " " + year.display() + " " + two_digits(left / 3600) + ":"
+        + two_digits(left % 3600 / 60) + ":" + two_digits(left % 60) + " GMT"
+}
+
+fn two_digits(n: i64) -> string {
+    if n < 10 { "0" + n.display() } else { n.display() }
+}
+
+/// The name RFC 9110 gives a status, such as `Not Found`.
+pub fn status_name(status: i64) -> string {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "Status",
+    }
+}

@@ -1,0 +1,295 @@
+module http;
+
+use stdlib::mem;
+use stdlib::net;
+use stdlib::string;
+use stdlib::time;
+
+/// Gets `url`, following redirects, with the limits of `Fetch::new`.
+pub fn get(url: string) -> Result<Reply, Error> {
+    Fetch::new("GET", url).send()
+}
+
+/// Sends `body` to `url` with `POST`.
+pub fn post(url: string, content_type: string, body: []u8) -> Result<Reply, Error> {
+    Fetch::new("POST", url).body(content_type, body).send()
+}
+
+/// A request to send. `https://` always checks the certificate of the server.
+///
+/// It gives up after 30 s, which cover everything from the name lookup to the
+/// last byte of the answer's body, follows at most 10 redirects, and refuses a
+/// body of more than 10 MiB.
+pub struct Fetch {
+    method: string,
+    url: string,
+    headers: Headers,
+    body: []u8,
+    timeout: time::Duration,
+    redirects: i64,
+    max_body: i64,
+    proxy: Option<string>,
+    /// The first thing wrong with it, which `send` gives.
+    failed: Option<Error>,
+
+    pub fn new(method: string, url: string) -> Fetch {
+        Fetch {
+            method: method,
+            url: url,
+            headers: Headers::new(),
+            body: slice_of_zeros<u8>(0),
+            timeout: time::Duration::seconds(30),
+            redirects: 10,
+            max_body: 10485760,
+            proxy: None,
+            failed: None
+        }
+    }
+
+    /// Sets a header. One that can't be sent is an error of `send`.
+    pub fn header(self, name: string, value: string) -> Fetch {
+        let mut fetch = self;
+        match fetch.headers.set(name, value) {
+            Ok(_) => {}
+            Err(e) => fetch.failed = Some(e),
+        }
+        fetch
+    }
+
+    pub fn body(self, content_type: string, body: []u8) -> Fetch {
+        let mut fetch = self.header("content-type", content_type);
+        fetch.body = body;
+        fetch
+    }
+
+    /// The time for everything, redirects included.
+    pub fn timeout(self, limit: time::Duration) -> Fetch {
+        let mut fetch = self;
+        fetch.timeout = limit;
+        fetch
+    }
+
+    /// How many redirects to follow. With 0, the redirect is the answer.
+    pub fn redirects(self, most: i64) -> Fetch {
+        let mut fetch = self;
+        fetch.redirects = most;
+        fetch
+    }
+
+    /// The largest body to accept.
+    pub fn max_body(self, bytes: i64) -> Fetch {
+        let mut fetch = self;
+        fetch.max_body = bytes;
+        fetch
+    }
+
+    /// Goes through the proxy at `url`, which starts with `http://`. The
+    /// environment is not looked at, so `HTTPS_PROXY` has to be given here.
+    pub fn proxy(self, url: string) -> Fetch {
+        let mut fetch = self;
+        fetch.proxy = Some(url);
+        fetch
+    }
+
+    /// Sends it and waits for the headers of the answer. An answer of any
+    /// status, 404 and 500 too, is `Ok`.
+    pub fn send(self) -> Result<Reply, Error> {
+        let mut fetch = self;
+        match mem::replace(&mut fetch.failed, None) {
+            Some(e) => return Err(e),
+            None => {}
+        }
+        let method_bytes = fetch.method.as_bytes();
+        if !is_token(&method_bytes, 0, method_bytes.len()) || fetch.method == "CONNECT" {
+            return Err(invalid_header("`" + fetch.method + "` is not a method to send"));
+        }
+        let start = time::Instant::now();
+        let mut url = Url::parse(&fetch.url)?;
+        let mut left = fetch.redirects;
+        loop {
+            let reply = fetch.send_once(&url, start)?;
+            let next = match redirected(&reply, &url)? {
+                Some(next) => next,
+                None => return Ok(reply),
+            };
+            if fetch.redirects == 0 {
+                return Ok(reply);
+            }
+            if left == 0 {
+                let message = "gave up after " + fetch.redirects.display() + " redirects";
+                return Err(Error { kind: ErrorKind::TooManyRedirects, message: message, status: 0 });
+            }
+            left -= 1;
+            if url.secure && !next.secure {
+                return Err(invalid_url(&(next.origin() + next.target), "an https:// address redirected to it"));
+            }
+            if !url.same_origin(&next) {
+                // They were meant for the first server only.
+                fetch.headers.remove("authorization");
+                fetch.headers.remove("cookie");
+                fetch.headers.remove("host");
+            }
+            let to_get = reply.status == 303 || (fetch.method == "POST" && reply.status < 303);
+            if to_get && fetch.method != "HEAD" {
+                fetch.method = "GET";
+                fetch.body = slice_of_zeros<u8>(0);
+                fetch.headers.remove("content-type");
+            }
+            url = next;
+        }
+    }
+
+    fn send_once(&self, url: &Url, start: time::Instant) -> Result<Reply, Error> {
+        let stream = self.connect(url, start)?;
+        let mut head = StringBuf::new();
+        let absolute = match &self.proxy {
+            Some(_) => !url.secure,
+            None => false,
+        };
+        head.push_str(self.method + " " + (if absolute { url.origin() } else { "" }) + url.target + " HTTP/1.1\r\n");
+        if !self.headers.has("host") {
+            head.push_str("host: " + url.host_header() + "\r\n");
+        }
+        if !self.headers.has("user-agent") {
+            head.push_str("user-agent: paco-http\r\n");
+        }
+        for field in &self.headers.fields {
+            match field.name {
+                "content-length" | "transfer-encoding" | "connection" => {}
+                _ => head.push_str(field.name + ": " + field.value + "\r\n"),
+            }
+        }
+        if self.body.len() > 0 || self.method == "POST" || self.method == "PUT" || self.method == "PATCH" {
+            head.push_str("content-length: " + self.body.len().display() + "\r\n");
+        }
+        head.push_str("connection: close\r\n\r\n");
+        stream.set_deadline(self.left(start));
+        stream.write_string(&head.to_string())?;
+        stream.write(&self.body)?;
+        let mut wire = Wire::new(Arc::new(stream));
+        loop {
+            let head = read_response_head(&mut wire)?;
+            // 1xx answers come before the real one.
+            if head.status >= 200 {
+                let framing = response_framing(&self.method, head.status, &head.headers)?;
+                let ResponseHead { status, minor: _, headers } = head;
+                return Ok(Reply {
+                    status: status,
+                    headers: headers,
+                    body: Body::new(framing),
+                    max_body: self.max_body,
+                    wire: wire
+                });
+            }
+            if head.status == 101 {
+                return Err(malformed("the server changed to another protocol"));
+            }
+        }
+    }
+
+    fn connect(&self, url: &Url, start: time::Instant) -> Result<net::Stream, Error> {
+        let stream = match &self.proxy {
+            Some(text) => {
+                let proxy = Url::parse(text)?;
+                if proxy.secure {
+                    return Err(invalid_url(text, "a proxy is reached with http://"));
+                }
+                let stream = net::connect_timeout(&proxy.host, proxy.port, self.left(start))?;
+                stream.set_deadline(self.left(start));
+                if url.secure { open_tunnel(stream, url)? } else { stream }
+            }
+            None => net::connect_timeout(&url.host, url.port, self.left(start))?,
+        };
+        stream.set_deadline(self.left(start));
+        if url.secure {
+            stream.start_tls(&url.host)?;
+        }
+        Ok(stream)
+    }
+
+    fn left(&self, start: time::Instant) -> time::Duration {
+        let spent = start.elapsed();
+        if spent.as_nanos() < self.timeout.as_nanos() { self.timeout.sub(spent) } else { time::Duration::nanos(0) }
+    }
+}
+
+const REPLY_LIMITS: i64 = 65536;
+
+fn read_response_head(wire: &mut Wire) -> Result<ResponseHead, Error> {
+    let limits = HeadLimits { line: REPLY_LIMITS, bytes: REPLY_LIMITS, fields: 200 };
+    let len = match wire.read_head(limits)? {
+        Some(len) => len,
+        None => return Err(malformed("the server closed the connection without an answer")),
+    };
+    let head = parse_response_head(&wire.held.data, wire.at, wire.at + len, limits.fields)?;
+    wire.skip(len);
+    Ok(head)
+}
+
+/// Asks a proxy for a connection to the host of `url`.
+fn open_tunnel(stream: net::Stream, url: &Url) -> Result<net::Stream, Error> {
+    let address = url.bracketed() + ":" + url.port.display();
+    stream.write_string(&("CONNECT " + address + " HTTP/1.1\r\nhost: " + address + "\r\n\r\n"))?;
+    // One byte at a time: what follows the head belongs to TLS.
+    let mut head = Bytes::new();
+    let mut scan = HeadScan::new();
+    let limits = HeadLimits { line: REPLY_LIMITS, bytes: REPLY_LIMITS, fields: 200 };
+    loop {
+        match scan.find(&head.data, 0, head.len, limits)? {
+            Some(len) => {
+                let status = parse_response_head(&head.data, 0, len, limits.fields)?.status;
+                if status < 200 || status > 299 {
+                    return Err(malformed("the proxy answered " + status.display() + " " + status_name(status)));
+                }
+                return Ok(stream);
+            }
+            None => {}
+        }
+        let piece = stream.read(1)?;
+        if piece.len() == 0 {
+            return Err(malformed("the proxy closed the connection"));
+        }
+        head.push(piece);
+    }
+}
+
+/// Where the answer sends the client, when it does.
+fn redirected(reply: &Reply, url: &Url) -> Result<Option<Url>, Error> {
+    match reply.status {
+        301 | 302 | 303 | 307 | 308 => match reply.headers.get("location") {
+            Some(location) => Ok(Some(url.join(location)?)),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The answer to a `Fetch`. The connection closes when it is dropped.
+pub struct Reply {
+    pub status: i64,
+    pub headers: Headers,
+    body: Body,
+    max_body: i64,
+    wire: Wire,
+
+    /// Whether the status is 200 to 299.
+    pub fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+    }
+
+    /// The next bytes of the body, at most `max`; none at its end. A
+    /// connection that ends before the body does is an error.
+    pub fn read(&mut self, max: i64) -> Result<[]u8, Error> {
+        self.body.read(&mut self.wire, max, self.max_body)
+    }
+
+    /// The rest of the body.
+    pub fn bytes(&mut self) -> Result<[]u8, Error> {
+        read_all(&mut self.body, &mut self.wire, self.max_body, None)
+    }
+
+    /// The rest of the body, as UTF-8 text.
+    pub fn text(&mut self) -> Result<string, Error> {
+        as_text(&self.bytes()?)
+    }
+}

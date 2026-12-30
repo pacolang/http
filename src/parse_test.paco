@@ -1,0 +1,277 @@
+module http;
+
+use stdlib::string;
+use stdlib::test;
+use stdlib::time;
+
+fn limits() -> HeadLimits {
+    HeadLimits { line: 60, bytes: 200, fields: 4 }
+}
+
+/// What reading `text` as a request gives: the head and its framing in
+/// words, `more` when it isn't whole, or the status that refuses it.
+fn request(text: string) -> string {
+    let bytes = text.as_bytes();
+    let len = match HeadScan::new().find(&bytes, 0, bytes.len(), limits()) {
+        Ok(Some(len)) => len,
+        Ok(None) => return "more",
+        Err(e) => return e.status.display(),
+    };
+    let head = match parse_request_head(&bytes, 0, len, 4) {
+        Ok(head) => head,
+        Err(e) => return e.status.display(),
+    };
+    let mut out = head.method + " " + head.target + " 1." + head.minor.display();
+    for (name, value) in head.headers.entries() {
+        out = out + " " + *name + "=" + *value;
+    }
+    match request_framing(&head.headers, head.minor) {
+        Ok(framing) => out + " " + framing_name(&framing),
+        Err(e) => e.status.display(),
+    }
+}
+
+fn framing_name(framing: &Framing) -> string {
+    match framing {
+        Framing::Length(n) => n.display(),
+        Framing::Chunked => "chunked",
+        Framing::UntilClose => "close",
+    }
+}
+
+#[test]
+fn reads_a_request_head() {
+    test::assert_eq(request("GET /a?b=1 HTTP/1.1\r\nHost: x\r\nA-B:  c d \t\r\n\r\n"), "GET /a?b=1 1.1 host=x a-b=c d 0");
+    test::assert_eq(request("GET / HTTP/1.0\r\n\r\nrest"), "GET / 1.0 0");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 12\r\n\r\n"), "POST / 1.1 content-length=12 12");
+    test::assert_eq(request("POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n"), "POST / 1.1 transfer-encoding=Chunked chunked");
+    test::assert_eq(request("GET / HTTP/1.1\r\nEmpty:\r\n\r\n"), "GET / 1.1 empty= 0");
+}
+
+#[test]
+fn waits_for_the_empty_line() {
+    test::assert_eq(request(""), "more");
+    test::assert_eq(request("GET / HTTP/1.1\r"), "more");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost: x\r\n\r"), "more");
+}
+
+#[test]
+fn a_length_that_can_be_read_in_two_ways_is_400() {
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n"), "400");
+}
+
+#[test]
+fn a_length_that_is_not_a_number_is_400() {
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 0x1\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length:\r\n\r\n"), "400");
+    test::assert_eq(request("POST / HTTP/1.1\r\nContent-Length: 9999999999999999999\r\n\r\n"), "400");
+}
+
+#[test]
+fn a_line_break_that_is_not_cr_lf_is_400() {
+    test::assert_eq(request("GET / HTTP/1.1\nHost: x\n\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost: x\rA: b\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost: x\nA: b\r\n\r\n"), "400");
+}
+
+#[test]
+fn a_header_line_without_a_valid_name_is_400() {
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost : x\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\n: x\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\n Host: x\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1\r\nHost: a\0b\r\n\r\n"), "400");
+}
+
+#[test]
+fn a_request_line_that_is_not_three_parts_is_refused() {
+    test::assert_eq(request("GET /\r\n\r\n"), "400");
+    test::assert_eq(request("GET  / HTTP/1.1\r\n\r\n"), "400");
+    test::assert_eq(request("GET / a HTTP/1.1\r\n\r\n"), "400");
+    test::assert_eq(request(" GET / HTTP/1.1\r\n\r\n"), "400");
+    test::assert_eq(request("G@T / HTTP/1.1\r\n\r\n"), "400");
+    test::assert_eq(request("GET /é HTTP/1.1\r\n\r\n"), "400");
+    test::assert_eq(request("GET / http/1.1\r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/1.1 \r\n\r\n"), "400");
+    test::assert_eq(request("GET / HTTP/2.0\r\n\r\n"), "505");
+}
+
+#[test]
+fn an_encoding_it_does_not_know_is_501() {
+    test::assert_eq(request("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), "501");
+}
+
+#[test]
+fn a_head_over_a_limit_is_refused() {
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    test::assert_eq(request("GET /" + long), "414");
+    let field = "A: " + long + "\r\n";
+    test::assert_eq(request("GET / HTTP/1.1\r\n" + field + field + field + field), "431");
+    test::assert_eq(request("GET / HTTP/1.1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\n\r\n"), "431");
+}
+
+#[test]
+fn a_head_that_comes_a_byte_at_a_time_is_the_same() {
+    let bytes = "GET / HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes();
+    let mut scan = HeadScan::new();
+    for end in 0..bytes.len() {
+        match scan.find(&bytes, 0, end, limits()) {
+            Ok(None) => {}
+            _ => panic("stopped at " + end.display()),
+        }
+    }
+    match scan.find(&bytes, 0, bytes.len(), limits()) {
+        Ok(Some(len)) => test::assert_eq(len, bytes.len()),
+        _ => panic("the head was not found"),
+    }
+}
+
+#[test]
+fn a_value_that_is_not_utf_8_is_read_as_latin_1() {
+    let mut bytes = "GET / HTTP/1.1\r\nA: caf_\r\n\r\n".as_bytes();
+    bytes[22] = 233;
+    match parse_request_head(&bytes, 0, bytes.len(), 4) {
+        Ok(head) => test::assert_eq(head.headers.get("a").unwrap().clone(), "café"),
+        Err(e) => panic(e.message),
+    }
+}
+
+fn response(method: string, text: string) -> string {
+    let bytes = text.as_bytes();
+    let head = match parse_response_head(&bytes, 0, bytes.len(), 4) {
+        Ok(head) => head,
+        Err(e) => return e.message,
+    };
+    match response_framing(&method, head.status, &head.headers) {
+        Ok(framing) => head.status.display() + " " + framing_name(&framing),
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn reads_a_response_head() {
+    test::assert_eq(response("GET", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"), "200 3");
+    test::assert_eq(response("GET", "HTTP/1.1 200\r\n\r\n"), "200 close");
+    test::assert_eq(response("GET", "HTTP/1.1 404 \r\nTransfer-Encoding: chunked\r\n\r\n"), "404 chunked");
+    test::assert_eq(response("HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"), "200 0");
+    test::assert_eq(response("GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n"), "304 0");
+    test::assert_eq(response("GET", "HTTP/1.1 2x0 OK\r\n\r\n"), "the status is not a number");
+    test::assert_eq(response("GET", "HTTP/1.1 2000\r\n\r\n"), "the status line has no status");
+    test::assert_eq(response("GET", "HTTP/1.1\r\n\r\n"), "the status line has no status");
+    test::assert_eq(response("GET", "ICY 200 OK\r\n\r\n"), "the first line has no HTTP version");
+}
+
+fn chunk(line: string) -> i64 {
+    let bytes = line.as_bytes();
+    match parse_chunk_size(&bytes, 0, bytes.len()) {
+        Ok(size) => size,
+        Err(_) => -1,
+    }
+}
+
+#[test]
+fn reads_the_size_of_a_chunk() {
+    test::assert_eq(chunk("0"), 0);
+    test::assert_eq(chunk("1aF"), 431);
+    test::assert_eq(chunk("5;name=value"), 5);
+    test::assert_eq(chunk("5 ;name"), 5);
+    test::assert_eq(chunk(""), -1);
+    test::assert_eq(chunk(" 5"), -1);
+    test::assert_eq(chunk("5 "), -1);
+    test::assert_eq(chunk("-5"), -1);
+    test::assert_eq(chunk("0x5"), -1);
+    test::assert_eq(chunk("5\r;"), -1);
+    test::assert_eq(chunk("1000000000000000"), -1);
+}
+
+#[test]
+fn a_header_that_could_write_another_is_refused() {
+    let mut headers = Headers::new();
+    test::assert(headers.set("X-A", "b\r\nSet-Cookie: c").is_err());
+    test::assert(headers.set("X-A", "b\0").is_err());
+    test::assert(headers.set("X-A", " b").is_err());
+    test::assert(headers.set("X A", "b").is_err());
+    test::assert(headers.set("", "b").is_err());
+    test::assert(headers.add("X:A", "b").is_err());
+    test::assert_eq(headers.len(), 0);
+    test::assert(headers.set("X-A", "b\tc é").is_ok());
+    test::assert(headers.set("x-a", "d").is_ok());
+    test::assert(headers.add("X-a", "e").is_ok());
+    test::assert_eq(headers.get("X-A").unwrap().clone(), "d");
+    test::assert_eq(headers.all("X-A").len(), 2);
+}
+
+/// The parts of a URL, or why it was refused.
+fn url(text: string) -> string {
+    match Url::parse(&text) {
+        Ok(url) => url.origin() + " " + url.host + " " + url.port.display() + " " + url.target,
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn reads_a_url() {
+    test::assert_eq(url("https://Example.com"), "https://example.com example.com 443 /");
+    test::assert_eq(url("http://a.b:8080/c?d=e#f"), "http://a.b:8080 a.b 8080 /c?d=e");
+    test::assert_eq(url("http://a?b/c"), "http://a a 80 /?b/c");
+    test::assert_eq(url("http://[::1]:81/"), "http://[::1]:81 ::1 81 /");
+    test::assert_eq(url("http://a:/"), "http://a a 80 /");
+    for bad in "http://|http:///a|http://a:b/|http://a:0/|http://a:65536/|http://u@a/|http://[::1/|http://[::1]x/".split(&"|") {
+        test::assert(url(bad).ends_with(&"its host or port is not valid"));
+    }
+    test::assert(url("ftp://a").ends_with(&"it does not start with http:// or https://"));
+    test::assert(url("http://a/b c").ends_with(&"it has a character that must be percent-encoded"));
+    test::assert(url("http://a/\r\nX: y").ends_with(&"it has a character that must be percent-encoded"));
+}
+
+fn joined(location: string) -> string {
+    let from = Url::parse(&"https://a.b/c/d?e").unwrap();
+    match from.join(&location) {
+        Ok(url) => url.origin() + url.target,
+        Err(e) => e.message,
+    }
+}
+
+#[test]
+fn follows_a_location() {
+    test::assert_eq(joined("http://x/y"), "http://x/y");
+    test::assert_eq(joined("//x/y"), "https://x/y");
+    test::assert_eq(joined("/y?z"), "https://a.b/y?z");
+    test::assert_eq(joined("y"), "https://a.b/c/y");
+    test::assert_eq(joined("?y"), "https://a.b/c/d?y");
+    test::assert_eq(joined("../../y/./z?../w"), "https://a.b/y/z?../w");
+    test::assert_eq(joined(".."), "https://a.b/");
+}
+
+#[test]
+fn reads_and_writes_a_query() {
+    let query = Query::parse(&"a=1&b=x+y%21&a=2&c&=d&&e=f=g").unwrap();
+    test::assert_eq(query.get("a").unwrap().clone(), "1");
+    test::assert_eq(query.all("a").len(), 2);
+    test::assert_eq(query.get("b").unwrap().clone(), "x y!");
+    test::assert_eq(query.get("c").unwrap().clone(), "");
+    test::assert_eq(query.get("e").unwrap().clone(), "f=g");
+    test::assert(query.get("z").is_none());
+    test::assert(Query::parse(&"a=%4").is_none());
+    test::assert(Query::parse(&"a=%zz").is_none());
+    test::assert(Query::parse(&"a=%ff").is_none());
+    test::assert_eq(Query::new().with("a b", "c&d=é").with("e", "~").to_string(), "a%20b=c%26d%3D%C3%A9&e=~");
+    test::assert_eq(decode(&"a+b%2Fc").unwrap(), "a+b/c");
+}
+
+#[test]
+fn writes_a_date() {
+    let nanos: u64 = 1000000000;
+    test::assert_eq(http_date(time::SystemTime::from_unix_nanos(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
+    test::assert_eq(http_date(time::SystemTime::from_unix_nanos(784111777 * nanos)), "Sun, 06 Nov 1994 08:49:37 GMT");
+    test::assert_eq(http_date(time::SystemTime::from_unix_nanos(951827696 * nanos)), "Tue, 29 Feb 2000 12:34:56 GMT");
+    test::assert_eq(http_date(time::SystemTime::from_unix_nanos(1798761599 * nanos)), "Thu, 31 Dec 2026 23:59:59 GMT");
+}

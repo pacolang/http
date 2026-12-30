@@ -1,0 +1,265 @@
+module http;
+
+use stdlib::string;
+
+const PERCENT: i64 = 37;
+const PLUS: i64 = 43;
+
+/// The names and values after the `?` of a URL, or in a form.
+pub struct Query {
+    pairs: Vec<(string, string)>,
+
+    pub fn new() -> Query {
+        Query { pairs: Vec::new() }
+    }
+
+    /// Reads `a=1&b=2`, undoing the percent-encoding and turning `+` into a
+    /// space. `None` when an escape is broken or the text isn't UTF-8.
+    pub fn parse(text: &string) -> Option<Query> {
+        let mut pairs: Vec<(string, string)> = Vec::new();
+        for part in text.split(&"&") {
+            if part == "" {
+                continue;
+            }
+            let bytes = part.as_bytes();
+            let equals = find_byte(&bytes, 0, bytes.len(), 61);
+            let value_at = if equals < bytes.len() { equals + 1 } else { equals };
+            match (decode_bytes(&bytes, 0, equals, true), decode_bytes(&bytes, value_at, bytes.len(), true)) {
+                (Some(name), Some(value)) => pairs.push((name, value)),
+                _ => return None,
+            }
+        }
+        Some(Query { pairs: pairs })
+    }
+
+    /// The first value of `name`.
+    pub fn get(&self, name: string) -> Option<&string> {
+        for (key, value) in &self.pairs {
+            if *key == name {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Every value of `name`, in order.
+    pub fn all(&self, name: string) -> Vec<&string> {
+        let mut values: Vec<&string> = Vec::new();
+        for (key, value) in &self.pairs {
+            if *key == name {
+                values.push(value);
+            }
+        }
+        values
+    }
+
+    /// Adds a name and its value, as they are: `to_string` encodes them.
+    pub fn with(self, name: string, value: string) -> Query {
+        let mut query = self;
+        query.pairs.push((name, value));
+        query
+    }
+
+    /// The text to write after a `?`, or to send as a form.
+    pub fn to_string(&self) -> string {
+        let mut parts: Vec<string> = Vec::new();
+        for (key, value) in &self.pairs {
+            parts.push(encode(key) + "=" + encode(value));
+        }
+        parts.join(&"&")
+    }
+}
+
+/// Percent-encodes everything but letters, digits and `-._~`, so that `text`
+/// can be one part of a path or of a query.
+pub fn encode(text: &string) -> string {
+    let mut out = StringBuf::new();
+    for b in text.bytes() {
+        if is_letter(b) || is_digit(b) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push(b as u8 as char);
+        } else {
+            out.push('%');
+            out.push(hex_letter(b / 16));
+            out.push(hex_letter(b % 16));
+        }
+    }
+    out.to_string()
+}
+
+/// Undoes the percent-encoding. `None` when an escape is broken or the
+/// result isn't UTF-8.
+pub fn decode(text: &string) -> Option<string> {
+    let bytes = text.as_bytes();
+    decode_bytes(&bytes, 0, bytes.len(), false)
+}
+
+fn decode_bytes(bytes: &[]u8, start: i64, end: i64, plus_is_space: bool) -> Option<string> {
+    let mut out: []u8 = slice_of_zeros<u8>(end - start);
+    let mut len = 0;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i] as i64;
+        if b == PERCENT {
+            if i + 2 >= end {
+                return None;
+            }
+            let high = hex_digit(bytes[i + 1] as i64);
+            let low = hex_digit(bytes[i + 2] as i64);
+            if high < 0 || low < 0 {
+                return None;
+            }
+            out[len] = (high * 16 + low) as u8;
+            i += 3;
+        } else {
+            out[len] = if b == PLUS && plus_is_space { SPACE as u8 } else { bytes[i] };
+            i += 1;
+        }
+        len += 1;
+    }
+    string_from_bytes(&out, 0, len)
+}
+
+fn hex_letter(digit: i64) -> char {
+    (if digit < 10 { 48 + digit } else { 55 + digit }) as u8 as char
+}
+
+/// An address this library can open.
+struct Url {
+    secure: bool,
+    /// Without the brackets of an IPv6 address.
+    host: string,
+    port: i64,
+    /// The path and the query, as they go in the request. It starts with `/`.
+    target: string,
+
+    fn parse(text: &string) -> Result<Url, Error> {
+        let (secure, rest) = if text.starts_with(&"https://") {
+            (true, after(text, 8))
+        } else if text.starts_with(&"http://") {
+            (false, after(text, 7))
+        } else {
+            return Err(invalid_url(text, "it does not start with http:// or https://"));
+        };
+        let bytes = rest.as_bytes();
+        if bytes.len() > 0 && !is_visible(&bytes, 0, bytes.len()) {
+            return Err(invalid_url(text, "it has a character that must be percent-encoded"));
+        }
+        let fragment = find_byte(&bytes, 0, bytes.len(), 35);
+        let mut path = find_byte(&bytes, 0, fragment, 47);
+        path = find_byte(&bytes, 0, path, 63);
+        let (host, port) = match parse_authority(&bytes, path, if secure { 443 } else { 80 }) {
+            Some(address) => address,
+            None => return Err(invalid_url(text, "its host or port is not valid")),
+        };
+        let target = ascii(&bytes, path, fragment);
+        Ok(Url {
+            secure: secure,
+            host: host,
+            port: port,
+            target: if target.starts_with(&"/") { target } else { "/" + target }
+        })
+    }
+
+    /// Where a `Location` header leads from here.
+    fn join(&self, location: &string) -> Result<Url, Error> {
+        if location.starts_with(&"http://") || location.starts_with(&"https://") {
+            return Url::parse(location);
+        }
+        if location.starts_with(&"//") {
+            return Url::parse(&(self.scheme() + ":" + *location));
+        }
+        let own = self.target.as_bytes();
+        let path_end = find_byte(&own, 0, own.len(), 63);
+        let target = if location.starts_with(&"/") {
+            location.clone()
+        } else if location.starts_with(&"?") {
+            ascii(&own, 0, path_end) + *location
+        } else {
+            let mut folder = path_end;
+            while own[folder - 1] as i64 != 47 {
+                folder -= 1;
+            }
+            ascii(&own, 0, folder) + *location
+        };
+        Url::parse(&(self.origin() + without_dots(&target)))
+    }
+
+    fn scheme(&self) -> string {
+        if self.secure { "https" } else { "http" }
+    }
+
+    fn origin(&self) -> string {
+        self.scheme() + "://" + self.host_header()
+    }
+
+    /// The host, with the port when it isn't the usual one.
+    fn host_header(&self) -> string {
+        let usual = if self.secure { 443 } else { 80 };
+        if self.port == usual { self.bracketed() } else { self.bracketed() + ":" + self.port.display() }
+    }
+
+    fn bracketed(&self) -> string {
+        if self.host.contains(&":") { "[" + self.host + "]" } else { self.host.clone() }
+    }
+
+    fn same_origin(&self, other: &Url) -> bool {
+        self.secure == other.secure && self.host == other.host && self.port == other.port
+    }
+}
+
+/// The host, in lower case, and the port of `bytes[0..end]`.
+fn parse_authority(bytes: &[]u8, end: i64, usual_port: i64) -> Option<(string, i64)> {
+    let mut host_start = 0;
+    let mut host_end = find_byte(bytes, 0, end, COLON);
+    let mut port_at = host_end;
+    if end > 0 && bytes[0] as i64 == 91 {
+        host_start = 1;
+        host_end = find_byte(bytes, 1, end, 93);
+        port_at = host_end + 1;
+    }
+    if host_end <= host_start || port_at > end {
+        return None;
+    }
+    for i in host_start..host_end {
+        let b = bytes[i] as i64;
+        let fits = is_letter(b) || is_digit(b) || b == 45 || b == 46 || b == 95;
+        if !fits && !(host_start == 1 && b == COLON) {
+            return None;
+        }
+    }
+    let host = ascii(bytes, host_start, host_end).to_lower();
+    if port_at == end || port_at + 1 == end {
+        return if port_at == end || bytes[port_at] as i64 == COLON { Some((host, usual_port)) } else { None };
+    }
+    let port = parse_digits(bytes, port_at + 1, end).unwrap_or(0);
+    if bytes[port_at] as i64 == COLON && port > 0 && port < 65536 { Some((host, port)) } else { None }
+}
+
+/// The path with its `.` and `..` parts resolved; the query stays as it is.
+fn without_dots(target: &string) -> string {
+    let bytes = target.as_bytes();
+    let path_end = find_byte(&bytes, 0, bytes.len(), 63);
+    let parts = ascii(&bytes, 1, path_end).split(&"/");
+    let mut kept: Vec<string> = Vec::new();
+    for i in 0..parts.len() {
+        let part = &parts[i];
+        let is_last = i == parts.len() - 1;
+        if *part == ".." {
+            kept.pop();
+        } else if *part != "." {
+            kept.push(part.clone());
+        }
+        if is_last && (*part == "." || *part == "..") {
+            kept.push("");
+        }
+    }
+    "/" + kept.join(&"/") + ascii(&bytes, path_end, bytes.len())
+}
+
+fn after(text: &string, at: i64) -> string {
+    text.get(at, string_len_bytes(text)).unwrap_or("")
+}
+
+fn invalid_url(url: &string, why: string) -> Error {
+    Error { kind: ErrorKind::InvalidUrl, message: "can't open `" + *url + "`: " + why, status: 0 }
+}

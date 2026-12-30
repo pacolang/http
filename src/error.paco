@@ -1,0 +1,76 @@
+module http;
+
+use stdlib::io;
+use stdlib::net;
+
+/// What went wrong, for a program that decides by it.
+pub enum ErrorKind {
+    /// The connection failed; the kind is the one `stdlib::net` gave.
+    Network(io::ErrorKind),
+    /// The other side sent something that is not HTTP, or that can be read
+    /// in two ways.
+    Malformed,
+    /// Something is over its limit: a line, the headers or a body.
+    TooLarge,
+    /// The bytes asked for as text are not UTF-8.
+    NotText,
+    /// A header name or value that can't be sent.
+    InvalidHeader,
+    /// A URL this library can't open.
+    InvalidUrl,
+    /// The redirects never reached an answer.
+    TooManyRedirects,
+}
+
+/// Why a request or an answer failed.
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: string,
+    /// The status a server answers this with, or 0 when it can't answer.
+    status: i64,
+
+    pub fn display(&self) -> string {
+        self.message.clone()
+    }
+
+    /// The answer that says this to a client: 400, 408, 413, 415 or another
+    /// that fits. For what isn't the client's fault, it is 500.
+    pub fn response(&self) -> Response {
+        if self.status == 0 {
+            return Response::status(500);
+        }
+        Response::text(self.message + "\n").with_status(self.status)
+    }
+
+    fn timed_out(&self) -> bool {
+        match &self.kind {
+            ErrorKind::Network(kind) => match kind {
+                io::ErrorKind::TimedOut => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+methods Error: From<net::NetError> {
+    fn from(e: net::NetError) -> Error {
+        let status = match &e.kind {
+            io::ErrorKind::TimedOut => 408,
+            _ => 0,
+        };
+        Error { kind: ErrorKind::Network(e.kind), message: e.message, status: status }
+    }
+}
+
+fn malformed(message: string) -> Error {
+    Error { kind: ErrorKind::Malformed, message: message, status: 400 }
+}
+
+fn too_large(message: string, status: i64) -> Error {
+    Error { kind: ErrorKind::TooLarge, message: message, status: status }
+}
+
+fn unsupported(message: string, status: i64) -> Error {
+    Error { kind: ErrorKind::Malformed, message: message, status: status }
+}

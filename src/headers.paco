@@ -1,0 +1,169 @@
+module http;
+
+use stdlib::string;
+
+struct Field {
+    name: string,
+    value: string,
+
+    fn clone(&self) -> Field {
+        Field { name: self.name.clone(), value: self.value.clone() }
+    }
+}
+
+/// The headers of a request or an answer, in order. Names are kept in lower
+/// case, and looking one up ignores case.
+pub struct Headers {
+    fields: Vec<Field>,
+
+    pub fn new() -> Headers {
+        Headers { fields: Vec::new() }
+    }
+
+    pub fn len(&self) -> i64 {
+        self.fields.len()
+    }
+
+    /// The first value of `name`.
+    pub fn get(&self, name: string) -> Option<&string> {
+        let name = name.to_lower();
+        for field in &self.fields {
+            if field.name == name {
+                return Some(&field.value);
+            }
+        }
+        None
+    }
+
+    /// Every value of `name`, in the order they came.
+    pub fn all(&self, name: string) -> Vec<&string> {
+        let name = name.to_lower();
+        let mut values: Vec<&string> = Vec::new();
+        for field in &self.fields {
+            if field.name == name {
+                values.push(&field.value);
+            }
+        }
+        values
+    }
+
+    pub fn has(&self, name: string) -> bool {
+        match self.get(name) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Every name with its value, in order.
+    pub fn entries(&self) -> Vec<(&string, &string)> {
+        let mut entries: Vec<(&string, &string)> = Vec::new();
+        for field in &self.fields {
+            entries.push((&field.name, &field.value));
+        }
+        entries
+    }
+
+    /// Gives `name` this value alone. A name that isn't a token, and a value
+    /// with a line break or another control character, are `InvalidHeader`
+    /// errors: they would let the value write headers of its own.
+    pub fn set(&mut self, name: string, value: string) -> Result<(), Error> {
+        check_field(&name, &value)?;
+        self.remove(name.clone());
+        self.push(name.to_lower(), value);
+        Ok(())
+    }
+
+    /// Adds one more value of `name`, under the rules of `set`.
+    pub fn add(&mut self, name: string, value: string) -> Result<(), Error> {
+        check_field(&name, &value)?;
+        self.push(name.to_lower(), value);
+        Ok(())
+    }
+
+    /// Takes every value of `name` away.
+    pub fn remove(&mut self, name: string) {
+        let name = name.to_lower();
+        let mut i = 0;
+        while i < self.fields.len() {
+            if self.fields[i].name == name {
+                self.fields.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn clone(&self) -> Headers {
+        Headers { fields: self.fields.clone() }
+    }
+
+    /// Adds what is known to be right: `name` is in lower case.
+    fn push(&mut self, name: string, value: string) {
+        self.fields.push(Field { name: name, value: value });
+    }
+
+    /// Whether the comma-separated values of `name` have `token`.
+    fn lists(&self, name: string, token: &string) -> bool {
+        for value in self.all(name) {
+            for part in value.split(&",") {
+                if part.trim().to_lower() == *token {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn check_field(name: &string, value: &string) -> Result<(), Error> {
+    let bytes = name.as_bytes();
+    if !is_token(&bytes, 0, bytes.len()) {
+        return Err(invalid_header("`" + *name + "` is not a header name"));
+    }
+    for b in value.bytes() {
+        if !is_value_byte(b) {
+            return Err(invalid_header("the value of `" + *name + "` has a control character"));
+        }
+    }
+    if value.trim() != *value {
+        return Err(invalid_header("the value of `" + *name + "` starts or ends with a space"));
+    }
+    Ok(())
+}
+
+fn invalid_header(message: string) -> Error {
+    Error { kind: ErrorKind::InvalidHeader, message: message, status: 0 }
+}
+
+/// Whether the bytes are a token of RFC 9110: what a method or a header name
+/// is made of.
+fn is_token(bytes: &[]u8, start: i64, end: i64) -> bool {
+    for i in start..end {
+        if !is_token_byte(bytes[i] as i64) {
+            return false;
+        }
+    }
+    start < end
+}
+
+fn is_token_byte(b: i64) -> bool {
+    if is_letter(b) || is_digit(b) {
+        return true;
+    }
+    match b {
+        33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => true,
+        _ => false,
+    }
+}
+
+fn is_letter(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_digit(b: i64) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_value_byte(b: i64) -> bool {
+    b == TAB || (b >= SPACE && b != 127)
+}

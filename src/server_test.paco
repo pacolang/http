@@ -1,0 +1,324 @@
+module http;
+
+use stdlib::net;
+use stdlib::string;
+use stdlib::test;
+use stdlib::time;
+
+fn hello(_request: &mut Request) -> Response {
+    Response::text("hello")
+}
+
+fn name(request: &mut Request) -> Response {
+    Response::text(request.method + " " + request.param("name").clone())
+}
+
+fn echo(request: &mut Request) -> Response {
+    match request.text() {
+        Ok(text) => Response::text(text),
+        Err(e) => e.response(),
+    }
+}
+
+fn broken(_request: &mut Request) -> Response {
+    panic("this handler has a bug")
+}
+
+fn slow(_request: &mut Request) -> Response {
+    time::sleep(time::Duration::millis(300));
+    Response::text("slow")
+}
+
+fn counted(_request: &mut Request) -> Response {
+    Response::stream("text/plain", move |out| {
+        for i in 0..3 {
+            out.write_string(&i.display())?;
+        }
+        Ok(())
+    })
+}
+
+fn cut(_request: &mut Request) -> Response {
+    Response::stream("text/plain", move |out| {
+        out.write_string(&"some")?;
+        out.stream.close();
+        out.write_string(&"lost")
+    })
+}
+
+fn routes() -> Router {
+    Router::new()
+        .get("/", hello)
+        .get("/name/{name}", name)
+        .get("/name/me", hello)
+        .post("/echo", echo)
+        .post("/ignored", hello)
+        .get("/broken", broken)
+        .get("/slow", slow)
+        .get("/counted", counted)
+        .get("/cut", cut)
+}
+
+struct Running {
+    server: Server,
+    port: i64,
+    done: JoinHandle<Result<(), Error>>,
+
+    /// Stops the server and says whether every request was answered.
+    fn stop(self) -> bool {
+        self.server.stop();
+        match self.done.join() {
+            Ok(result) => result.is_ok(),
+            Err(e) => panic(e.message()),
+        }
+    }
+}
+
+fn run(options: Options) -> Running {
+    let listener = net::listen_on(&"127.0.0.1", 0).unwrap();
+    let port = listener.port();
+    let server = Server::new(routes().handler(), options);
+    let copy = server.clone();
+    let done = spawn { copy.serve(listener) };
+    Running { server: server, port: port, done: done }
+}
+
+fn open(port: i64) -> net::Stream {
+    let stream = net::connect(&"127.0.0.1", port).unwrap();
+    stream.set_deadline(time::Duration::seconds(10));
+    stream
+}
+
+/// Everything the server sends until it closes, without the dates.
+fn read_all_text(stream: &net::Stream) -> string {
+    let mut all = Bytes::new();
+    loop {
+        let piece = stream.read(65536).unwrap();
+        if piece.len() == 0 {
+            break;
+        }
+        all.push(piece);
+    }
+    let bytes = all.take();
+    let mut kept: Vec<string> = Vec::new();
+    for line in string_from_bytes(&bytes, 0, bytes.len()).unwrap().split(&"\r\n") {
+        if !line.starts_with(&"date: ") {
+            kept.push(line);
+        }
+    }
+    kept.join(&"|")
+}
+
+/// What a server with the default limits answers to these bytes.
+fn exchange(text: string) -> string {
+    exchange_with(Options::new(), text)
+}
+
+fn exchange_with(options: Options, text: string) -> string {
+    let running = run(options);
+    let stream = open(running.port);
+    stream.write_string(&text).unwrap();
+    let answer = read_all_text(&stream);
+    test::assert(running.stop());
+    answer
+}
+
+/// The first line of the answer to a `GET` of `path`, and its body.
+fn status_and_body(method: string, path: string) -> string {
+    let answer = exchange(method + " " + path + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let parts = answer.split(&"||");
+    parts[0].split(&"|")[0] + "|" + parts[1]
+}
+
+const HELLO: string = "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|";
+
+#[test]
+fn answers_a_request() {
+    test::assert_eq(
+        exchange("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        HELLO + "connection: close|content-length: 5||hello"
+    );
+}
+
+#[test]
+fn a_connection_serves_requests_in_order() {
+    let first = "GET /name/a HTTP/1.1\r\nHost: x\r\n\r\n";
+    let second = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc";
+    let third = "\r\nGET /name/me HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    test::assert_eq(
+        exchange(first + second + third),
+        HELLO + "content-length: 5||GET a" + HELLO + "content-length: 3||abc" + HELLO
+            + "connection: close|content-length: 5||hello"
+    );
+}
+
+#[test]
+fn routes_by_method_and_path() {
+    test::assert_eq(status_and_body("GET", "/name/a%20b%2Fc?x=1"), "HTTP/1.1 200 OK|GET a b/c");
+    test::assert_eq(status_and_body("GET", "/n%61me/me"), "HTTP/1.1 200 OK|hello");
+    test::assert_eq(status_and_body("GET", "http://x/name/z"), "HTTP/1.1 200 OK|GET z");
+    test::assert_eq(status_and_body("GET", "/name/"), "HTTP/1.1 404 Not Found|Not Found\n");
+    test::assert_eq(status_and_body("GET", "/name/a/b"), "HTTP/1.1 404 Not Found|Not Found\n");
+    test::assert_eq(status_and_body("GET", "/name/%zz"), "HTTP/1.1 400 Bad Request|the path is not valid percent-encoded text\n");
+    test::assert_eq(status_and_body("DELETE", "/echo"), "HTTP/1.1 405 Method Not Allowed|Method Not Allowed\n");
+    test::assert(exchange("GET /echo HTTP/1.0\r\n\r\n").contains(&"|allow: POST|"));
+}
+
+#[test]
+fn head_gets_the_headers_only() {
+    test::assert_eq(
+        exchange("HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        HELLO + "connection: close|content-length: 5||"
+    );
+}
+
+#[test]
+fn reads_a_body_in_chunks() {
+    let head = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    test::assert(exchange(head + "3\r\nabc\r\n0A;x=y\r\n0123456789\r\n0\r\nTrailer: t\r\n\r\n").ends_with(&"|content-length: 13||abc0123456789"));
+    test::assert(exchange(head + "0\r\n\r\n").ends_with(&"|content-length: 0||"));
+    for bad in "3\r\nabcd\r\n0\r\n\r\n|3\nabc\r\n0\r\n\r\n|x\r\n|3\r\nabc\r\n0\r\nbad trailer\r\n\r\n|3\r\nabc\r\n\r\n".split(&"|") {
+        test::assert(exchange(head + bad).starts_with(&"HTTP/1.1 400 Bad Request|"));
+    }
+}
+
+#[test]
+fn refuses_what_is_malformed_and_closes() {
+    let next = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    test::assert_eq(
+        exchange("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n" + next),
+        "HTTP/1.1 400 Bad Request|content-type: text/plain; charset=utf-8|connection: close|content-length: 58||"
+            + "both Content-Length and Transfer-Encoding are given\n"
+    );
+}
+
+#[test]
+fn a_request_needs_one_host() {
+    test::assert(exchange("GET / HTTP/1.1\r\n\r\n").starts_with(&"HTTP/1.1 400 "));
+    test::assert(exchange("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").starts_with(&"HTTP/1.1 400 "));
+    test::assert(exchange("GET / HTTP/1.0\r\n\r\n").starts_with(&"HTTP/1.1 200 "));
+    test::assert(exchange("CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n").starts_with(&"HTTP/1.1 501 "));
+}
+
+#[test]
+fn a_body_over_the_limit_is_413() {
+    let mut options = Options::new();
+    options.max_body = 4;
+    let head = "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n";
+    test::assert(exchange_with(options, head + "Content-Length: 4\r\n\r\nabcd").starts_with(&"HTTP/1.1 200 "));
+    test::assert(exchange_with(options, head + "Content-Length: 5\r\n\r\nabcde").starts_with(&"HTTP/1.1 413 "));
+    let chunked = head + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    test::assert(exchange_with(options, chunked).starts_with(&"HTTP/1.1 413 "));
+}
+
+#[test]
+fn a_body_nobody_reads_does_not_become_a_request() {
+    let first = "POST /ignored HTTP/1.1\r\nHost: x\r\nContent-Length: 18\r\n\r\nGET / HTTP/1.1\r\n\r\n";
+    let answer = exchange(first + "GET /name/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    test::assert_eq(answer, HELLO + "content-length: 5||hello" + HELLO + "connection: close|content-length: 5||GET b");
+}
+
+#[test]
+fn asks_for_a_body_only_when_it_is_read() {
+    let running = run(Options::new());
+    let stream = open(running.port);
+    stream.write_string(&"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+    test::assert_eq(stream.read_string(100).unwrap(), "HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_string(&"ok").unwrap();
+    test::assert(read_all_text(&stream).ends_with(&"||ok"));
+    let ignored = open(running.port);
+    ignored.write_string(&"POST /ignored HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n").unwrap();
+    test::assert_eq(read_all_text(&ignored), HELLO + "connection: close|content-length: 5||hello");
+    test::assert(running.stop());
+}
+
+#[test]
+fn a_handler_that_panics_answers_500_and_hurts_no_other() {
+    let running = run(Options::new());
+    let other = open(running.port);
+    let stream = open(running.port);
+    stream.write_string(&"GET /broken HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    test::assert(read_all_text(&stream).starts_with(&"HTTP/1.1 500 Internal Server Error|"));
+    other.write_string(&"GET / HTTP/1.0\r\n\r\n").unwrap();
+    test::assert(read_all_text(&other).ends_with(&"||hello"));
+    test::assert(running.stop());
+}
+
+#[test]
+fn a_streamed_body_goes_in_chunks() {
+    test::assert_eq(
+        exchange("GET /counted HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        "HTTP/1.1 200 OK|content-type: text/plain|connection: close|transfer-encoding: chunked||1|0|1|1|1|2|0||"
+    );
+    test::assert(exchange("GET /counted HTTP/1.0\r\n\r\n").ends_with(&"|connection: close||012"));
+    test::assert(exchange("GET /cut HTTP/1.1\r\nHost: x\r\n\r\n").ends_with(&"||4|some|"));
+}
+
+#[test]
+fn a_slow_client_is_cut() {
+    let mut options = Options::new();
+    options.head_timeout = time::Duration::millis(100);
+    options.idle_timeout = time::Duration::millis(100);
+    options.stall_timeout = time::Duration::millis(100);
+    test::assert(exchange_with(options, "GET / HTTP/1.1\r\nHo").starts_with(&"HTTP/1.1 408 "));
+    test::assert_eq(exchange_with(options, ""), "");
+    test::assert_eq(exchange_with(options, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"), HELLO + "content-length: 5||hello");
+    let body = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nab";
+    test::assert(exchange_with(options, body).starts_with(&"HTTP/1.1 408 "));
+}
+
+#[test]
+fn stopping_finishes_the_request_in_progress() {
+    let running = run(Options::new());
+    let idle = open(running.port);
+    let busy = open(running.port);
+    busy.write_string(&"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    time::sleep(time::Duration::millis(100));
+    let port = running.port;
+    let start = time::Instant::now();
+    running.server.stop();
+    test::assert_eq(read_all_text(&idle), "");
+    test::assert(start.elapsed().as_millis() < 150);
+    test::assert_eq(read_all_text(&busy), HELLO + "connection: close|content-length: 4||slow");
+    test::assert(running.stop());
+    test::assert(net::connect(&"127.0.0.1", port).is_err());
+}
+
+#[test]
+fn stopping_does_not_wait_forever() {
+    let mut options = Options::new();
+    options.shutdown_timeout = time::Duration::millis(50);
+    let running = run(options);
+    let busy = open(running.port);
+    busy.write_string(&"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    time::sleep(time::Duration::millis(100));
+    test::assert(!running.stop());
+}
+
+#[test]
+fn a_full_server_makes_the_next_wait() {
+    let mut options = Options::new();
+    options.max_connections = 1;
+    let running = run(options);
+    let first = open(running.port);
+    let second = open(running.port);
+    second.write_string(&"GET / HTTP/1.0\r\n\r\n").unwrap();
+    second.set_deadline(time::Duration::millis(100));
+    test::assert(second.read(10).is_err());
+    first.close();
+    second.set_deadline(time::Duration::seconds(10));
+    test::assert(read_all_text(&second).ends_with(&"||hello"));
+    test::assert(running.stop());
+}
+
+#[test]
+#[should_panic]
+fn two_routes_for_the_same_requests_are_a_bug() {
+    Router::new().get("/a/{b}", hello).get("/a/{c}", hello);
+}
+
+#[test]
+#[should_panic]
+fn a_parameter_is_a_whole_segment() {
+    Router::new().get("/a/b{c}", hello);
+}
